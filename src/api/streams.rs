@@ -772,22 +772,49 @@ pub fn ytdlp_path() -> Option<String> {
     found
 }
 
-/// A JavaScript runtime for yt-dlp's YouTube challenges. yt-dlp only enables
-/// Deno by default; with none at all it drops signature-ciphered formats, which
-/// leaves age-restricted videos with only storyboards.
-pub fn ytdlp_js_runtime() -> Option<&'static str> {
-    static C: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
-    *C.get_or_init(|| {
-        for name in ["deno", "node", "bun", "quickjs"] {
-            let mut cmd = Command::new(name);
-            cmd.arg("--version");
-            hide_window(&mut cmd);
-            if cmd.output().map(|o| o.status.success()).unwrap_or(false) {
-                return Some(name);
-            }
+/// A JavaScript runtime for yt-dlp's YouTube challenges. yt-dlp ships no JS
+/// engine of its own; without a runtime it drops signature-ciphered formats,
+/// which leaves age-restricted videos with only storyboards.
+static JS_RUNTIME_CACHED: parking_lot::Mutex<Option<Option<String>>> = parking_lot::Mutex::new(None);
+
+/// Forget the runtime found for yt-dlp (e.g. after fetching Deno).
+pub fn reset_js_runtime_cache() {
+    *JS_RUNTIME_CACHED.lock() = None;
+}
+
+/// The runtime argument for yt-dlp's `--js-runtimes`: a Deno the app fetched or
+/// bundled, else a runtime found on PATH.
+pub fn ytdlp_js_runtime() -> Option<String> {
+    let mut cached = JS_RUNTIME_CACHED.lock();
+    if let Some(found) = cached.as_ref() {
+        return found.clone();
+    }
+    let found = find_js_runtime();
+    *cached = Some(found.clone());
+    found
+}
+
+fn find_js_runtime() -> Option<String> {
+    let exe = if cfg!(windows) { "deno.exe" } else { "deno" };
+    let mut bundled = Vec::new();
+    if let Some(d) = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())) {
+        bundled.push(d.join(exe));
+    }
+    bundled.push(crate::store::data_dir().join(exe));
+    for path in bundled {
+        if path.is_file() {
+            return Some(format!("deno:{}", path.display()));
         }
-        None
-    })
+    }
+    for name in ["deno", "node", "bun", "quickjs"] {
+        let mut cmd = Command::new(name);
+        cmd.arg("--version");
+        hide_window(&mut cmd);
+        if cmd.output().map(|o| o.status.success()).unwrap_or(false) {
+            return Some(name.to_string());
+        }
+    }
+    None
 }
 
 fn find_ytdlp(custom: &str) -> Option<String> {
@@ -865,6 +892,15 @@ fn ytdlp_signed_in(video_id: &str) -> Option<Result<StreamInfo>> {
     Some(res)
 }
 
+/// What the user can do when the signed-in retry cannot produce a stream.
+fn signed_in_hint() -> &'static str {
+    if ytdlp_js_runtime().is_none() {
+        "Age-restricted videos need a JavaScript runtime. Open Settings and click Update next to yt-dlp; it installs Deno too."
+    } else {
+        "YouTube blocked this video for the signed-in account. Check that it plays on youtube.com with the account connected in Settings."
+    }
+}
+
 /// Retries a resolution YouTube refused to an anonymous caller with the account.
 fn with_sign_in_fallback(video_id: &str, res: Result<StreamInfo>) -> Result<StreamInfo> {
     // YouTube can refuse the anonymous call while yt-dlp still exits 0 with only
@@ -872,10 +908,9 @@ fn with_sign_in_fallback(video_id: &str, res: Result<StreamInfo>) -> Result<Stre
     let res = res.and_then(|i| if playable(&i) { Ok(i) } else { Err(anyhow!("No playable stream found")) });
     match res {
         Err(e) if needs_sign_in(&format!("{e:#}")) => match ytdlp_signed_in(video_id) {
-            Some(Ok(info)) => Ok(info),
-            Some(Err(e2)) => Err(anyhow!(
-                "{e}\nyt-dlp (signed in): {e2}\nAge-restricted videos need a current yt-dlp with a JavaScript runtime. Update yt-dlp in Settings."
-            )),
+            Some(Ok(info)) if playable(&info) => Ok(info),
+            Some(Ok(_)) => Err(anyhow!("{}", signed_in_hint())),
+            Some(Err(e2)) => Err(anyhow!("{e}\nyt-dlp (signed in): {}\n{e2}", signed_in_hint())),
             None if crate::api::auth::signed_in() => Err(anyhow!(
                 "{e}\nYouTube wants a signed-in viewer for this video. Connect “YouTube watch history” in Settings (it signs in through your browser) and Stream Tube will play it with your account through yt-dlp."
             )),

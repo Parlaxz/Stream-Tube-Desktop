@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.12.4
+
+### Fixed
+
+- Stream Tube now downloads Deno for yt-dlp when no JavaScript runtime (Deno, Node, Bun or QuickJS) is installed. YouTube only releases playable formats after a JavaScript challenge, so age-restricted videos returned storyboards only on machines without one. Settings → Backend & network → Update yt-dlp installs both yt-dlp and Deno.
+- A storyboard-only result from the signed-in retry is now an error with a hint: install a JavaScript runtime, or check that the account can play the video on youtube.com.
+
 ## 0.12.3
 
 ### Fixed

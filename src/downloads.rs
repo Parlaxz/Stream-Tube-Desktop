@@ -934,13 +934,58 @@ static YTDLP_FETCHING: AtomicBool = AtomicBool::new(false);
 
 const YTDLP_ASSET: (&str, &str, &str) = ("yt-dlp/yt-dlp", "latest", if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp_linux" });
 
-/// Downloads yt-dlp into the data folder, then starts the downloads waiting for it.
+/// yt-dlp needs a JavaScript runtime for YouTube's player challenges; Deno is
+/// the one it enables by default. Fetched next to yt-dlp so no separate install
+/// is needed.
+const DENO_ASSET: (&str, &str, &str) = (
+    "denoland/deno",
+    "latest",
+    if cfg!(windows) {
+        "deno-x86_64-pc-windows-msvc.zip"
+    } else if cfg!(target_os = "macos") {
+        if cfg!(target_arch = "aarch64") { "deno-aarch64-apple-darwin.zip" } else { "deno-x86_64-apple-darwin.zip" }
+    } else if cfg!(target_arch = "aarch64") {
+        "deno-aarch64-unknown-linux-gnu.zip"
+    } else {
+        "deno-x86_64-unknown-linux-gnu.zip"
+    },
+);
+
+fn fetch_deno(pct: &AtomicU32) -> anyhow::Result<()> {
+    let dir = store::data_dir();
+    let exe = if cfg!(windows) { "deno.exe" } else { "deno" };
+    let archive = dir.join("deno.zip.part");
+    download_github_asset_progress(DENO_ASSET, &archive, Some(pct))?;
+    pct.store(UNPACKING, Ordering::SeqCst);
+    // Windows 10+ ships bsdtar, which reads zip files; GNU tar does too
+    let mut c = Command::new("tar");
+    c.arg("-xf").arg(&archive).arg("-C").arg(&dir).arg(exe);
+    hide_window(&mut c);
+    let unpacked = c.status().map(|s| s.success()).unwrap_or(false);
+    let _ = std::fs::remove_file(&archive);
+    if !unpacked {
+        anyhow::bail!("could not unpack Deno");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.join(exe), std::fs::Permissions::from_mode(0o755))?;
+    }
+    streams::reset_js_runtime_cache();
+    if streams::ytdlp_js_runtime().is_none() {
+        anyhow::bail!("the downloaded Deno does not run");
+    }
+    Ok(())
+}
+
+/// Downloads yt-dlp and, when no JavaScript runtime is installed, Deno into the
+/// data folder, then starts the downloads waiting for them.
 pub fn fetch_ytdlp(cx: &mut App) {
     if YTDLP_FETCHING.swap(true, Ordering::SeqCst) {
         return;
     }
     YTDLP_PCT.store(0, Ordering::SeqCst);
-    toast(cx, translate("Downloading yt-dlp…"));
+    toast(cx, translate("Downloading playback tools…"));
     repaint_while(&YTDLP_FETCHING, cx);
     cx.spawn(async move |cx| {
         let res = crate::ui::blocking(|| -> anyhow::Result<()> {
@@ -959,6 +1004,10 @@ pub fn fetch_ytdlp(cx: &mut App) {
             if streams::ytdlp_path().is_none() {
                 anyhow::bail!("the downloaded yt-dlp does not run");
             }
+            streams::reset_js_runtime_cache();
+            if streams::ytdlp_js_runtime().is_none() {
+                fetch_deno(&YTDLP_PCT)?;
+            }
             Ok(())
         })
         .await;
@@ -970,7 +1019,7 @@ pub fn fetch_ytdlp(cx: &mut App) {
             let pending: Vec<_> = std::mem::take(&mut *PENDING.lock());
             match res {
                 Ok(()) => {
-                    toast(cx, translate("yt-dlp is ready"));
+                    toast(cx, translate("Playback tools are ready"));
                     for (v, f) in pending {
                         start(v, f, cx);
                     }
@@ -992,6 +1041,14 @@ mod fetch_tests {
         super::download_github_asset(super::YTDLP_ASSET, &p).unwrap();
         assert!(std::fs::metadata(&p).unwrap().len() > 1_000_000);
         let _ = std::fs::remove_file(&p);
+    }
+
+    /// network: cargo test --release deno_download -- --ignored
+    #[::core::prelude::v1::test]
+    #[ignore]
+    fn deno_download() {
+        super::fetch_deno(&super::YTDLP_PCT).unwrap();
+        assert!(super::streams::ytdlp_js_runtime().is_some());
     }
 }
 

@@ -1353,21 +1353,11 @@ impl SettingsPage {
             ))
             .child(row("Use IPv4 only", "Force IPv4 for new requests. Turn this off if YouTube flags your IPv4 connection.", switch("ipv4", s.ipv4_only, |s, v| s.ipv4_only = v, cx), cx))
             .child(row("Proxy", "Restart required", text_field(&self.input("proxy"), 320., cx), cx))
-            .child(row("Update yt-dlp", "", pill("ytu", Some("refresh-cw"), "Update", cx).on_click(|_, _, cx| {
-                cx.spawn(async move |cx| {
-                    let out = blocking(|| {
-                        crate::api::streams::ytdlp_path().map(|p| {
-                            let mut c = std::process::Command::new(p);
-                            c.arg("-U");
-                            crate::api::streams::hide_window(&mut c);
-                            c.output().map(|o| String::from_utf8_lossy(&o.stdout).lines().last().unwrap_or("").to_string()).unwrap_or_else(|e| e.to_string())
-                        })
-                    })
-                    .await;
-                    let _ = cx.update(|cx| toast(cx, out.unwrap_or_else(|| "yt-dlp not found".into())));
-                })
-                .detach();
-            }), cx))
+            .child(row("Update yt-dlp", "Also installs Deno for age-restricted videos when no JavaScript runtime is found", if let Some(f) = crate::downloads::ytdlp_fetch() {
+                fetch_progress("ytdlp-prog-update", f, cx)
+            } else {
+                pill("ytu", Some("refresh-cw"), "Update", cx).on_click(|_, _, cx| crate::downloads::fetch_ytdlp(cx)).into_any_element()
+            }, cx))
     }
 
     fn downloads(&self, cx: &mut Context<Self>) -> Div {
