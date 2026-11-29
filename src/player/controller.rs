@@ -1427,7 +1427,6 @@ impl Player {
 
     pub fn set_volume(&mut self, v: f64) {
         let v = v.clamp(0.0, self.max_volume());
-        eprintln!("[VOL] set_volume raw={v} old={}", self.volume);
         self.volume = v;
         if let Some(m) = &self.mpv {
             // mpv caps the volume property at volume-max (default 130%)

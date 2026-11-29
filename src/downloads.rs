@@ -343,6 +343,9 @@ fn ytdlp_run(bin: &str, dir: &std::path::Path, url: &str, fmt: &str, s: &store::
     {
         let mut cmd = Command::new(bin);
         cmd.args(extra);
+        if let Some(js) = crate::api::streams::ytdlp_js_runtime() {
+            cmd.arg("--js-runtimes").arg(js);
+        }
         if let Some(p) = crate::store::proxy_setting() {
             cmd.arg("--proxy").arg(p);
         }

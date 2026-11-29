@@ -763,6 +763,24 @@ pub fn ytdlp_path() -> Option<String> {
     found
 }
 
+/// A JavaScript runtime for yt-dlp's YouTube challenges. yt-dlp only enables
+/// Deno by default; with none at all it drops signature-ciphered formats, which
+/// leaves age-restricted videos with only storyboards.
+pub fn ytdlp_js_runtime() -> Option<&'static str> {
+    static C: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+    *C.get_or_init(|| {
+        for name in ["deno", "node", "bun", "quickjs"] {
+            let mut cmd = Command::new(name);
+            cmd.arg("--version");
+            hide_window(&mut cmd);
+            if cmd.output().map(|o| o.status.success()).unwrap_or(false) {
+                return Some(name);
+            }
+        }
+        None
+    })
+}
+
 fn find_ytdlp(custom: &str) -> Option<String> {
     let mut candidates: Vec<String> = Vec::new();
     if !custom.is_empty() {
@@ -834,7 +852,9 @@ fn with_sign_in_fallback(video_id: &str, res: Result<StreamInfo>) -> Result<Stre
     match res {
         Err(e) if needs_sign_in(&format!("{e:#}")) => match ytdlp_signed_in(video_id) {
             Some(Ok(info)) => Ok(info),
-            Some(Err(e2)) => Err(anyhow!("{e}\nyt-dlp (signed in): {e2}")),
+            Some(Err(e2)) => Err(anyhow!(
+                "{e}\nyt-dlp (signed in): {e2}\nAge-restricted videos need a current yt-dlp with a JavaScript runtime. Update yt-dlp in Settings."
+            )),
             None if crate::api::auth::signed_in() => Err(anyhow!(
                 "{e}\nYouTube wants a signed-in viewer for this video. Connect “YouTube watch history” in Settings (it signs in through your browser) and Stream Tube will play it with your account through yt-dlp."
             )),
@@ -850,6 +870,9 @@ fn ytdlp_streams_with(video_id: &str, cookies: Option<&std::path::Path>) -> Resu
     // The app chooses its own tracks. Request the inventory even when
     // yt-dlp cannot choose a default download format.
     cmd.args(["-J", "--ignore-no-formats-error", "--no-playlist"]);
+    if let Some(js) = ytdlp_js_runtime() {
+        cmd.arg("--js-runtimes").arg(js);
+    }
     if let Some(c) = cookies {
         cmd.arg("--cookies").arg(c);
     }
@@ -1272,6 +1295,20 @@ mod kids_tests {
         // a regular video still goes through visionOS
         let regular = super::resolve("dQw4w9WgXcQ").unwrap();
         assert_eq!(regular.source, "visionos");
+    }
+}
+
+#[cfg(test)]
+mod age_restricted_tests {
+    /// An age-restricted video resolves through the signed-in yt-dlp retry, which
+    /// needs a JavaScript runtime to solve YouTube's challenge.
+    /// Needs Settings → Account signed in and Deno, Node, Bun or QuickJS installed.
+    #[test]
+    #[ignore = "network + browser sign-in + JavaScript runtime"]
+    fn live_age_restricted() {
+        let info = super::resolve("RBPk185Hd0A").expect("age-restricted resolve");
+        println!("source={} video={} audio={}", info.source, info.video.len(), info.audio.len());
+        assert!(!info.video.is_empty(), "no playable video formats");
     }
 }
 

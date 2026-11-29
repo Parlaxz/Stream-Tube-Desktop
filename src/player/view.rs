@@ -456,10 +456,10 @@ impl Render for PlayerView {
                     if step == 0.0 {
                         return;
                     }
-                    eprintln!("[VOL] wheel step={step} volume={volume}");
                     cx.stop_propagation();
                     player.update(cx, |p, cx| {
                         p.set_volume(volume + step as f64);
+                        p.show_keyboard_feedback(KeyboardFeedback::Volume(p.volume), cx);
                         cx.notify();
                     });
                 });
@@ -684,16 +684,16 @@ impl Render for PlayerView {
                     div()
                         .flex()
                         .items_center()
-                        .gap_1()
-                        .px_3()
-                        .py_1()
+                        .gap_1p5()
+                        .px_4()
+                        .py_1p5()
                         .rounded_full()
                         .bg(hsla(0., 0., 0., 0.6))
                         .text_color(white())
-                        .text_sm()
+                        .text_base()
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(text)
-                        .child(icon(feedback_icon).size_4().text_color(white())),
+                        .child(icon(feedback_icon).size_5().text_color(white())),
                 ),
             );
         }

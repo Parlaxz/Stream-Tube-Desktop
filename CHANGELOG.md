@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.12.2
+
+### Fixed
+
+- Age-restricted videos play again. yt-dlp needs a JavaScript runtime (Deno, Node, Bun or QuickJS) to solve YouTube's challenge; Stream Tube now finds an installed one and passes it to yt-dlp, for playback and downloads. Without it, the signed-in retry returned only storyboards.
+- When the signed-in retry still fails, the error now says that age-restricted videos need a current yt-dlp with a JavaScript runtime.
+
+### Player
+
+- Changing the volume with the mouse wheel shows the on-screen volume indicator.
+
 ## 0.12.1
 
 ### Fixed
