@@ -98,6 +98,15 @@ fn resolve_anonymous(video_id: &str) -> Result<StreamInfo> {
             let yd = ytdlp_streams(video_id);
             let vr = vr.join().unwrap_or_else(|_| Err(anyhow!("innertube thread panicked")));
             match (yd, vr) {
+                (Ok(y), Ok(mut v)) if !playable(&y) && playable(&v) => {
+                    if v.storyboard.is_none() {
+                        v.storyboard = y.storyboard;
+                    }
+                    if v.captions.is_empty() {
+                        v.captions = y.captions;
+                    }
+                    Ok(v)
+                }
                 (Ok(mut y), Ok(v)) => {
                     if y.storyboard.is_none() {
                         y.storyboard = v.storyboard;
@@ -835,7 +844,16 @@ pub(crate) fn verification_requested(error: &str) -> bool {
 
 fn needs_sign_in(error: &str) -> bool {
     let e = error.to_ascii_lowercase();
-    verification_requested(&e) || e.contains("sign in to") || e.contains("age-restricted") || e.contains("--cookies")
+    verification_requested(&e)
+        || e.contains("sign in to")
+        || e.contains("age-restricted")
+        || e.contains("--cookies")
+        || e.contains("no playable stream")
+}
+
+/// Whether a resolution has something the player can open.
+fn playable(info: &StreamInfo) -> bool {
+    !info.video.is_empty() || !info.muxed.is_empty() || info.hls_url.is_some()
 }
 
 /// yt-dlp with the browser sign-in's cookies, for videos YouTube only plays to a
@@ -849,6 +867,9 @@ fn ytdlp_signed_in(video_id: &str) -> Option<Result<StreamInfo>> {
 
 /// Retries a resolution YouTube refused to an anonymous caller with the account.
 fn with_sign_in_fallback(video_id: &str, res: Result<StreamInfo>) -> Result<StreamInfo> {
+    // YouTube can refuse the anonymous call while yt-dlp still exits 0 with only
+    // storyboards. Nothing is playable, so let the account try.
+    let res = res.and_then(|i| if playable(&i) { Ok(i) } else { Err(anyhow!("No playable stream found")) });
     match res {
         Err(e) if needs_sign_in(&format!("{e:#}")) => match ytdlp_signed_in(video_id) {
             Some(Ok(info)) => Ok(info),
@@ -1306,9 +1327,12 @@ mod age_restricted_tests {
     #[test]
     #[ignore = "network + browser sign-in + JavaScript runtime"]
     fn live_age_restricted() {
-        let info = super::resolve("RBPk185Hd0A").expect("age-restricted resolve");
+        let id = std::env::var("VID").unwrap_or_else(|_| "RBPk185Hd0A".into());
+        let info = super::resolve(&id).expect("age-restricted resolve");
         println!("source={} video={} audio={}", info.source, info.video.len(), info.audio.len());
         assert!(!info.video.is_empty(), "no playable video formats");
+        let (v, _) = super::pick_formats(&info, 1080, 0, "vp9", None);
+        assert!(v.is_some(), "no format the player can choose");
     }
 }
 
@@ -1337,6 +1361,11 @@ mod playability_tests {
         });
         let err = playability_error(&age, None).unwrap().to_string();
         assert!(needs_sign_in(&err), "must match AGE_CHECK_REQUIRED: {err}");
+    }
+
+    #[test]
+    fn unplayable_result_needs_sign_in() {
+        assert!(needs_sign_in("No playable stream found"));
     }
 
     #[test]

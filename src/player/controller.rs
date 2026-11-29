@@ -921,7 +921,8 @@ impl Player {
         .detach();
     }
 
-    /// The built-in streams failed to open: fetch them again through yt-dlp.
+    /// The built-in streams failed to open: resolve them again, including the
+    /// signed-in retry for videos YouTube refuses to anonymous callers.
     fn fallback_to_ytdlp(&mut self, cx: &mut Context<Self>) {
         self.preloaded_until = 0.0;
         self.fallback_tried = true;
@@ -930,7 +931,7 @@ impl Player {
         let serial = self.load_serial;
         let resume = (self.time > 1.0).then_some(self.time);
         cx.spawn(async move |this, cx| {
-            let res = blocking(move || streams::ytdlp_streams(&id)).await;
+            let res = blocking(move || streams::get_streams(&id)).await;
             let _ = this.update(cx, |p, cx| {
                 if p.load_serial != serial {
                     return;

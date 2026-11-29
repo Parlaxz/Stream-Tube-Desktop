@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.12.3
+
+### Fixed
+
+- Age-restricted videos whose anonymous extraction returns only storyboards now retry with the browser sign-in. yt-dlp reports success with no playable formats for these videos, so the sign-in retry was skipped before.
+- When the built-in streams fail mid-playback, the player resolves them again through the same signed-in retry instead of an anonymous-only yt-dlp call.
+- Innertube formats are kept when yt-dlp returns only storyboards, instead of being discarded.
+
 ## 0.12.2
 
 ### Fixed
