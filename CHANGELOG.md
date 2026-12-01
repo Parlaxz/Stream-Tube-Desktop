@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.12.5
+
+### Tabs
+
+- Ctrl+Shift+T reopens closed tabs: the last one first, then older ones, each back where it was and in its old folder. The history keeps the last 20 tabs.
+- New tabs open at the far right of the tab bar instead of beside the current tab.
+
 ## 0.12.4
 
 ### Fixed

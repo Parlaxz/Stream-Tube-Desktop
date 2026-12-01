@@ -771,6 +771,16 @@ struct Tab {
     group: Option<u64>,
 }
 
+/// A closed tab, kept so Ctrl+Shift+T can reopen it.
+struct ClosedTab {
+    route: Route,
+    title: Option<String>,
+    channel: Option<TabChannel>,
+    group: Option<u64>,
+    /// the slot it had when closed, so it reopens where it was
+    index: usize,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct TabGroup {
     id: u64,
@@ -891,6 +901,8 @@ pub struct AppView {
     /// tab shown through the fields below
     tabs: Vec<Tab>,
     active_tab: usize,
+    /// recently closed tabs, newest last (Ctrl+Shift+T)
+    closed: Vec<ClosedTab>,
     next_tab_id: u64,
     pub route: Route,
     /// space is down: released quickly it toggles pause, held it plays at 2x
@@ -1220,6 +1232,7 @@ impl AppView {
         Self {
             tabs,
             active_tab,
+            closed: Vec::new(),
             next_tab_id,
             route: start,
             page,
@@ -1836,10 +1849,10 @@ impl AppView {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         let player = crate::player::controller::create(cx);
-        // right after the current tab, like a browser
+        // new tabs go at the far right, after every existing tab
         // a room or social tab always sits right after the pinned Home tab,
         // before group strips and ordinary tabs
-        let at = if matches!(&route, Route::Room | Route::Social) { 1.min(self.tabs.len()) } else { self.active_tab + 1 };
+        let at = if matches!(&route, Route::Room | Route::Social) { 1.min(self.tabs.len()) } else { self.tabs.len() };
         self.tabs.insert(at, Tab { id, route, title, channel, page: None, history: Vec::new(), forward: Vec::new(), player, group: None });
         // inserting before the active tab shifts its slot; keep pointing at it
         if at <= self.active_tab {
@@ -1940,12 +1953,51 @@ impl AppView {
             // neighbour, which could expand a collapsed group and start its video
             self.switch_tab(0, window, cx);
         }
+        // the room is a live session, not a page, so it cannot reopen
+        let tab = &self.tabs[index];
+        if !matches!(tab.route, Route::Room) {
+            if self.closed.len() == 20 {
+                self.closed.remove(0);
+            }
+            self.closed.push(ClosedTab {
+                route: tab.route.clone(),
+                title: tab.title.clone(),
+                channel: tab.channel.clone(),
+                group: tab.group,
+                index,
+            });
+        }
         self.tabs.remove(index);
         if index < self.active_tab {
             self.active_tab -= 1;
         }
         self.save_tabs(cx);
         cx.notify();
+    }
+
+    /// Reopens the most recently closed tab in its old slot and group, like
+    /// Ctrl+Shift+T in a browser. Pressing it again walks back through history.
+    fn reopen_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(closed) = self.closed.pop() else { return };
+        if closed.route == Route::Home {
+            self.switch_tab(0, window, cx);
+            return;
+        }
+        cx.set_global(OpenMenu(None));
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        let player = crate::player::controller::create(cx);
+        let at = closed.index.min(self.tabs.len());
+        // a folder that no longer exists cannot hold the tab
+        let group = closed.group.filter(|gid| self.groups.iter().any(|g| g.id == *gid));
+        self.tabs.insert(
+            at,
+            Tab { id, route: closed.route, title: closed.title, channel: closed.channel, page: None, history: Vec::new(), forward: Vec::new(), player, group },
+        );
+        if at <= self.active_tab {
+            self.active_tab += 1;
+        }
+        self.switch_tab(at, window, cx);
     }
 
     fn cycle_tab(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
@@ -3556,10 +3608,15 @@ impl AppView {
             self.refresh(window, cx);
             return;
         }
-        // tabs: Ctrl+T new, Ctrl+W close, Ctrl+Tab / Ctrl+Shift+Tab next / previous, Ctrl+1..9 pick
+        // tabs: Ctrl+T new, Ctrl+Shift+T reopen closed, Ctrl+W close,
+        // Ctrl+Tab / Ctrl+Shift+Tab next / previous, Ctrl+1..9 pick
         if m.control && !m.alt {
             match k {
-                "t" if !m.shift => {
+                "t" if m.shift => {
+                    self.reopen_tab(window, cx);
+                    return;
+                }
+                "t" => {
                     self.new_tab(Route::Home, None, None, true, window, cx);
                     return;
                 }
