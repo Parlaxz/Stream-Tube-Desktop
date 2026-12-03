@@ -1,6 +1,6 @@
 use crate::api::types::*;
 use crate::store;
-use crate::ui::app::{MenuItem, Route, confirm, navigate, open_menu, prompt_text};
+use crate::ui::app::{AppearanceTarget, MenuItem, Route, confirm, navigate, open_appearance_dialog, open_menu, prompt_text};
 use crate::ui::cards::*;
 use crate::ui::widgets::*;
 use crate::ui::*;
@@ -204,6 +204,13 @@ impl Render for FeedPage {
                         }),
                     )
                     .child(pill("refresh", Some("refresh-cw"), "Refresh", cx).on_click(cx.listener(|t, _, _, cx| t.refresh(cx))))
+                    .when_some(self.profile, |d, id| {
+                        d.child(pill("pf-appearance", Some("palette"), "Edit appearance", cx).on_click(move |_, window, cx| {
+                            if let Some(pr) = store::profiles().into_iter().find(|p| p.id == id) {
+                                open_appearance_dialog(AppearanceTarget::Profile(id), pr.name, pr.color, pr.icon, window, cx);
+                            }
+                        }))
+                    })
                     .child(pill("manage", Some("users"), "Manage", cx).on_click(|_, window, cx| navigate(Route::Channels, window, cx))),
             );
         let kind = self.kind;
@@ -335,6 +342,7 @@ impl Render for ChannelsPage {
             let cid = s.channel_id.clone();
             let cid2 = s.channel_id.clone();
             let name = s.name.clone();
+            let pinned = s.pinned;
             let in_profile = cur_profile.as_ref().map(|pr| pr.channels.contains(&s.channel_id));
             let pid = self.profile;
             list = list.child(
@@ -379,6 +387,11 @@ impl Render for ChannelsPage {
                             }
                             let c = cid2.clone();
                             let n = name.clone();
+                            let pc = cid2.clone();
+                            items.push(MenuItem::new(if pinned { "pin-off" } else { "pin" }, if pinned { "Unpin channel" } else { "Pin channel" }, move |_, cx| {
+                                store::set_channel_pinned(&pc, !pinned);
+                                cx.refresh_windows();
+                            }));
                             items.push(MenuItem::new("user-minus", "Unsubscribe", move |_, cx| {
                                 store::unsubscribe(&c);
                                 crate::ui::cards::sync_subscription(c.clone(), false, cx);

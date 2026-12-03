@@ -37,6 +37,7 @@ pub enum PlayerEvent {
 pub enum KeyboardFeedback {
     Volume(f64),
     Seek(f64),
+    Speed(f64),
 }
 
 const SEEK_DISK_CACHE_LIMIT: u64 = 128 * 1024 * 1024;

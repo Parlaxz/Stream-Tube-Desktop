@@ -64,6 +64,23 @@ mod playback_error_tests {
     }
 }
 
+#[cfg(test)]
+mod speed_wheel_tests {
+    use super::speed_wheel_delta;
+    use gpui_kit::{ScrollDelta, point, px};
+
+    #[::core::prelude::v1::test]
+    fn wheel_notch_moves_one_speed_step() {
+        assert_eq!(speed_wheel_delta(&ScrollDelta::Lines(point(0.0, 1.0)), 0.25, 0.1), 0.25);
+        assert_eq!(speed_wheel_delta(&ScrollDelta::Lines(point(0.0, -2.0)), 0.25, 0.1), -0.1);
+        assert_eq!(speed_wheel_delta(&ScrollDelta::Lines(point(0.0, 0.0)), 0.25, 0.1), 0.0);
+        let smooth = speed_wheel_delta(&ScrollDelta::Pixels(point(px(0.), px(50.))), 0.25, 0.1);
+        assert!((smooth - 0.2).abs() < 1e-6, "touchpad pixels scale smoothly, got {smooth}");
+        let down = speed_wheel_delta(&ScrollDelta::Pixels(point(px(0.), px(-25.))), 0.25, 0.1);
+        assert!(down < 0.0, "swipe down lowers the speed, got {down}");
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Menu {
     Main,
@@ -296,6 +313,23 @@ pub fn set_aspect_mode(value: &str, cx: &mut App) {
 
 fn speed_label(s: f64) -> String {
     if (s - 1.0).abs() < 0.001 { translate("Normal").into() } else { format!("{s}") }
+}
+
+/// Wheel mapping for the speed buttons: one mouse-wheel notch is one step
+/// (up raises, down lowers); touchpad pixels scale smoothly.
+fn speed_wheel_delta(delta: &ScrollDelta, up_step: f64, down_step: f64) -> f64 {
+    match delta {
+        ScrollDelta::Lines(d) => {
+            if d.y > 0.0 {
+                up_step
+            } else if d.y < 0.0 {
+                -down_step
+            } else {
+                0.0
+            }
+        }
+        ScrollDelta::Pixels(d) => f32::from(d.y) as f64 * 0.004,
+    }
 }
 
 impl Render for PlayerView {
@@ -669,6 +703,7 @@ impl Render for PlayerView {
         let player = self.player.read(cx);
         let feedback = match player.keyboard_feedback() {
             Some(KeyboardFeedback::Volume(volume)) => Some(("volume-2", tf!("{0}%", volume.round()))),
+            Some(KeyboardFeedback::Speed(s)) => Some(("gauge", format!("{s}x"))),
             Some(KeyboardFeedback::Seek(seconds)) => {
                 let icon = if seconds < 0.0 { "arrow-left" } else { "arrow-right" };
                 let seconds = (seconds * 10.0).round() / 10.0;
@@ -1418,15 +1453,20 @@ impl PlayerView {
                     pp.update(cx, |p, cx| {
                         let s = p.speed;
                         p.set_speed(s + delta);
+                        p.show_keyboard_feedback(KeyboardFeedback::Speed(p.speed), cx);
                         cx.notify()
                     })
                 })
         };
+        let speed_up_step = st.speed_up_step.max(0.01);
+        let speed_down_step = st.speed_down_step.max(0.01);
+        let speed_wheel = pp.clone();
         let speed_group = div()
+            .id("c-spd-group")
             .flex()
             .items_center()
             .gap_0p5()
-            .child(speed_btn("c-spd-down", "minus", -st.speed_down_step.max(0.01)))
+            .child(speed_btn("c-spd-down", "minus", -speed_down_step))
             .child(
                 div()
                     .id("c-spd")
@@ -1446,7 +1486,21 @@ impl PlayerView {
                         cx.notify();
                     })),
             )
-            .child(speed_btn("c-spd-up", "plus", st.speed_up_step.max(0.01)));
+            .child(speed_btn("c-spd-up", "plus", speed_up_step))
+            .on_scroll(move |ev, _, cx| {
+                // Wheel up raises the speed, wheel down lowers it. Swallowed so
+                // the whole-player volume wheel layer does not also fire.
+                let delta = speed_wheel_delta(&ev.delta, speed_up_step, speed_down_step);
+                if delta == 0.0 {
+                    return;
+                }
+                cx.stop_propagation();
+                speed_wheel.update(cx, |p, cx| {
+                    p.set_speed(p.speed + delta);
+                    p.show_keyboard_feedback(KeyboardFeedback::Speed(p.speed), cx);
+                    cx.notify();
+                });
+            });
         let vol_icon = if muted || volume <= 0.0 { "volume-x" } else if volume < 50.0 { "volume-1" } else { "volume-2" };
         let vol_frac = if muted { 0.0 } else { (volume / pl.max_volume()).min(1.0) as f32 };
         let vol_level = if muted { 0 } else { volume.round() as i64 };

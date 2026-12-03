@@ -394,6 +394,19 @@ impl WatchPage {
         let id = self.id.clone();
         let pid = self.playlist_id.clone().filter(|p| !p.starts_with("local:"));
         self.counted_rating = store::rating(&self.id);
+        if crate::api::auth::signed_in() {
+            let check = id.clone();
+            cx.spawn(async move |this, cx| {
+                let res = blocking(move || crate::api::auth::playlist_membership(&check)).await;
+                if let Ok(set) = res {
+                    let _ = this.update(cx, |this, cx| {
+                        cx.default_global::<crate::ui::app::PlaylistsHolding>().0.insert(this.id.clone(), set);
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
         if store::settings_snapshot().ryd {
             let rating_id = id.clone();
             cx.spawn(async move |this, cx| {
@@ -661,6 +674,24 @@ impl WatchPage {
         let dislikes = dislike_n.map(vote_count);
         let ratio = like_n.zip(dislike_n).filter(|(l, d)| l + d > 0).map(|(l, d)| l as f32 / (l + d) as f32);
         let video_item = self.player.read(cx).video.clone().unwrap_or_else(|| VideoItem { id: w.id.clone(), title: w.title.clone(), ..Default::default() });
+        // playlists holding this video: local ones from the store, account ones
+        // from the check the page made when it loaded
+        let mut hits: Vec<crate::ui::app::PlaylistHit> = store::playlists_containing(&w.id)
+            .into_iter()
+            .map(|(id, name)| crate::ui::app::PlaylistHit { id: format!("local:{id}"), name })
+            .collect();
+        if crate::api::auth::signed_in() {
+            let remote = cx
+                .try_global::<crate::ui::app::PlaylistsHolding>()
+                .and_then(|m| m.0.get(&w.id).cloned())
+                .unwrap_or_default();
+            for cp in store::account_playlists() {
+                if remote.contains(&cp.item.id) {
+                    hits.push(crate::ui::app::PlaylistHit { id: cp.item.id, name: cp.item.title });
+                }
+            }
+        }
+        let v_inpl = video_item.clone();
         let cid = w.channel.id.clone();
         let cname = w.channel.name.clone();
         let cname_hover = if p.dark { white() } else { p.text2 };
@@ -857,6 +888,37 @@ impl WatchPage {
                             .child(pill("w-save", Some("bookmark"), "Save", cx).on_click(move |_, window, cx| {
                                 crate::ui::app::open_save_dialog(v_save.clone(), window, cx)
                             }))
+                            .when(!hits.is_empty() || s.in_playlists_always, |d| {
+                                let hits = hits.clone();
+                                let v = v_inpl.clone();
+                                let has = !hits.is_empty();
+                                d.child(
+                                    div()
+                                        .id("w-inpl")
+                                        .flex()
+                                        .flex_none()
+                                        .items_center()
+                                        .gap_2()
+                                        .h_9()
+                                        .px_4()
+                                        .rounded_full()
+                                        .bg(if has { p.accent } else { p.chip })
+                                        .cursor_pointer()
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .hover(move |x| if has { x.bg(p.accent).opacity(0.88) } else { x.bg(p.hover) })
+                                        .child(icon("list-video").size_4().text_color(if has { white() } else { p.accent }))
+                                        .child(div().text_color(if has { white() } else { p.text }).child(translate("playlist")))
+                                        .on_click(move |_, window, cx| {
+                                            let checked = hits.iter().map(|h| h.id.clone()).collect();
+                                            crate::ui::app::open_dialog(
+                                                crate::ui::app::Dialog::InPlaylists { video: v.clone(), hits: hits.clone(), checked },
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                )
+                            })
                             .child(
                                 pill("w-more", Some("ellipsis"), "", cx).w_9().px_0().justify_center().on_click(move |ev, window, cx| {
                                     open_menu(ev.position(), video_menu_items(&v_more), window, cx);

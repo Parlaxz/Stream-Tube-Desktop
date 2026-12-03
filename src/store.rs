@@ -183,6 +183,21 @@ pub struct Settings {
     // Social: what activity friends can see. All off by default.
     pub share_likes: bool,
     pub share_dislikes: bool,
+    // Sidebar visibility (all on by default).
+    pub sidebar_home: bool,
+    pub sidebar_shorts: bool,
+    pub sidebar_subscriptions: bool,
+    pub sidebar_you: bool,
+    pub sidebar_history: bool,
+    pub sidebar_playlists: bool,
+    pub sidebar_downloads: bool,
+    pub sidebar_profiles: bool,
+    pub sidebar_account_playlists: bool,
+    pub sidebar_subs_list: bool,
+    /// Letters used for compact-rail labels (profile, playlist, channel names).
+    pub sidebar_acronym_len: u32,
+    /// Show the playlist button under every video, not only in playlists.
+    pub in_playlists_always: bool,
 }
 
 impl Default for Settings {
@@ -322,6 +337,18 @@ impl Default for Settings {
             hover_preview: true,
             share_likes: false,
             share_dislikes: false,
+            sidebar_home: true,
+            sidebar_shorts: true,
+            sidebar_subscriptions: true,
+            sidebar_you: true,
+            sidebar_history: true,
+            sidebar_playlists: true,
+            sidebar_downloads: true,
+            sidebar_profiles: true,
+            sidebar_account_playlists: true,
+            sidebar_subs_list: true,
+            sidebar_acronym_len: 3,
+            in_playlists_always: false,
         }
     }
 }
@@ -413,6 +440,7 @@ fn normalize_settings(s: &mut Settings) {
     s.read_ahead_mb = s.read_ahead_mb.min(4096);
     s.read_ahead_back_mb = s.read_ahead_back_mb.min(4096);
     s.profile_refresh_min = s.profile_refresh_min.max(1);
+    s.sidebar_acronym_len = s.sidebar_acronym_len.clamp(1, 8);
 }
 
 pub fn settings_snapshot() -> Arc<Settings> {
@@ -612,6 +640,18 @@ fn db() -> &'static Mutex<Connection> {
         // on every 5-second playback progress save.
         conn.execute_batch(&format!("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; {TABLES}"))
         .expect("init db");
+        // Appearance columns added after the first release: a database that
+        // already exists gains them here (the error just means it is there).
+        let _ = conn.execute("ALTER TABLE profiles ADD COLUMN icon TEXT NOT NULL DEFAULT 'folder'", []);
+        let _ = conn.execute("ALTER TABLE playlists ADD COLUMN color INTEGER", []);
+        let _ = conn.execute("ALTER TABLE playlists ADD COLUMN icon TEXT", []);
+        let _ = conn.execute("ALTER TABLE account_playlists ADD COLUMN color INTEGER", []);
+        let _ = conn.execute("ALTER TABLE account_playlists ADD COLUMN icon TEXT", []);
+        let _ = conn.execute("ALTER TABLE account_playlists ADD COLUMN name_override TEXT", []);
+        let _ = conn.execute("ALTER TABLE profiles ADD COLUMN acronym TEXT", []);
+        let _ = conn.execute("ALTER TABLE playlists ADD COLUMN acronym TEXT", []);
+        let _ = conn.execute("ALTER TABLE account_playlists ADD COLUMN acronym TEXT", []);
+        let _ = conn.execute("ALTER TABLE subscriptions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0", []);
         // Older builds seeded "Watch later" and "Favorites" playlists. Stop
         // seeding them: the sidebar now lists the account's own playlists. Keep
         // any locally saved videos as normal playlists instead of losing them.
@@ -672,14 +712,15 @@ pub struct Subscription {
     pub channel_id: String,
     pub name: String,
     pub avatar: Option<String>,
+    pub pinned: bool,
 }
 
 pub fn subscriptions() -> Vec<Subscription> {
     let conn = db().lock();
     let mut st = conn
-        .prepare("SELECT channel_id, name, avatar FROM subscriptions ORDER BY name COLLATE NOCASE")
+        .prepare("SELECT channel_id, name, avatar, pinned FROM subscriptions ORDER BY pinned DESC, name COLLATE NOCASE")
         .unwrap();
-    st.query_map([], |r| Ok(Subscription { channel_id: r.get(0)?, name: r.get(1)?, avatar: r.get(2)? }))
+    st.query_map([], |r| Ok(Subscription { channel_id: r.get(0)?, name: r.get(1)?, avatar: r.get(2)?, pinned: r.get::<_, Option<i64>>(3)?.unwrap_or(0) != 0 }))
         .unwrap()
         .filter_map(Result::ok)
         .collect()
@@ -709,19 +750,39 @@ pub fn unsubscribe(channel_id: &str) {
     let _ = conn.execute("DELETE FROM feed_cache WHERE channel_id=?1", [channel_id]);
 }
 
+/// Pins a subscribed channel so it sorts first in the sidebar and rail.
+pub fn set_channel_pinned(channel_id: &str, pinned: bool) {
+    let _ = db().lock().execute(
+        "UPDATE subscriptions SET pinned=?2 WHERE channel_id=?1",
+        params![channel_id, pinned as i64],
+    );
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Profile {
     pub id: i64,
     pub name: String,
     pub color: u32,
+    pub icon: String,
+    /// Custom compact-rail label; None falls back to the name's first letters.
+    pub acronym: Option<String>,
     pub channels: Vec<String>,
 }
 
 pub fn profiles() -> Vec<Profile> {
     let conn = db().lock();
-    let mut st = conn.prepare("SELECT id, name, color FROM profiles ORDER BY id").unwrap();
+    let mut st = conn.prepare("SELECT id, name, color, icon, acronym FROM profiles ORDER BY id").unwrap();
     let mut ps: Vec<Profile> = st
-        .query_map([], |r| Ok(Profile { id: r.get(0)?, name: r.get(1)?, color: r.get::<_, i64>(2)? as u32, channels: vec![] }))
+        .query_map([], |r| {
+            Ok(Profile {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                color: r.get::<_, i64>(2)? as u32,
+                icon: r.get::<_, Option<String>>(3)?.unwrap_or_else(|| "folder".into()),
+                acronym: r.get::<_, Option<String>>(4)?.filter(|a| !a.trim().is_empty()),
+                channels: vec![],
+            })
+        })
         .unwrap()
         .filter_map(Result::ok)
         .collect();
@@ -736,6 +797,13 @@ pub fn create_profile(name: &str, color: u32) -> i64 {
     let conn = db().lock();
     let _ = conn.execute("INSERT INTO profiles(name, color) VALUES (?1, ?2)", params![name, color as i64]);
     conn.last_insert_rowid()
+}
+
+pub fn profile_update(id: i64, name: &str, color: u32, icon: &str, acronym: Option<&str>) {
+    let _ = db().lock().execute(
+        "UPDATE profiles SET name=?2, color=?3, icon=?4, acronym=?5 WHERE id=?1",
+        params![id, name, color as i64, icon, acronym.map(str::trim).filter(|a| !a.is_empty())],
+    );
 }
 
 pub fn delete_profile(id: i64) {
@@ -951,6 +1019,10 @@ pub struct LocalPlaylist {
     pub protected: bool,
     pub count: usize,
     pub thumbnail: Option<String>,
+    pub color: Option<u32>,
+    pub icon: Option<String>,
+    /// Custom compact-rail label; None falls back to the name's first letters.
+    pub acronym: Option<String>,
 }
 
 pub fn playlists() -> Vec<LocalPlaylist> {
@@ -958,7 +1030,8 @@ pub fn playlists() -> Vec<LocalPlaylist> {
     let mut st = conn
         .prepare(
             "SELECT p.id, p.name, p.protected, (SELECT COUNT(*) FROM playlist_items i WHERE i.playlist_id=p.id),
-                    (SELECT json FROM playlist_items i WHERE i.playlist_id=p.id ORDER BY position LIMIT 1)
+                    (SELECT json FROM playlist_items i WHERE i.playlist_id=p.id ORDER BY position LIMIT 1),
+                    p.color, p.icon, p.acronym
              FROM playlists p ORDER BY p.protected DESC, p.created_at",
         )
         .unwrap();
@@ -970,6 +1043,9 @@ pub fn playlists() -> Vec<LocalPlaylist> {
             protected: r.get::<_, i64>(2)? != 0,
             count: r.get::<_, i64>(3)? as usize,
             thumbnail: j.and_then(|j| serde_json::from_str::<VideoItem>(&j).ok()).map(|v| v.thumbnail),
+            color: r.get::<_, Option<i64>>(5)?.map(|c| c as u32),
+            icon: r.get(6)?,
+            acronym: r.get::<_, Option<String>>(7)?.filter(|a| !a.trim().is_empty()),
         })
     })
     .unwrap()
@@ -988,6 +1064,15 @@ pub fn playlist_create(name: &str) -> i64 {
 
 pub fn playlist_rename(id: i64, name: &str) {
     let _ = db().lock().execute("UPDATE playlists SET name=?2 WHERE id=?1", params![id, name]);
+}
+
+/// Renames a local playlist unless it is protected ("Watch later" keeps its name
+/// so `is_watch_later` keeps working), and always updates its appearance.
+pub fn playlist_update(id: i64, name: &str, color: Option<u32>, icon: Option<&str>, acronym: Option<&str>) {
+    let _ = db().lock().execute(
+        "UPDATE playlists SET name=CASE WHEN protected=0 THEN ?2 ELSE name END, color=?3, icon=?4, acronym=?5 WHERE id=?1",
+        params![id, name, color.map(|c| c as i64), icon, acronym.map(str::trim).filter(|a| !a.is_empty())],
+    );
 }
 
 /// The local "Watch later" playlist used when not signed in, created on first use.
@@ -1049,6 +1134,21 @@ pub fn playlist_contains(id: i64, video_id: &str) -> bool {
         .is_some()
 }
 
+/// Local playlists that hold the video: protected first, then creation order.
+pub fn playlists_containing(video_id: &str) -> Vec<(i64, String)> {
+    let conn = db().lock();
+    let mut st = conn
+        .prepare(
+            "SELECT p.id, p.name FROM playlists p JOIN playlist_items i ON i.playlist_id=p.id
+             WHERE i.video_id=?1 ORDER BY p.protected DESC, p.created_at",
+        )
+        .unwrap();
+    st.query_map([video_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .filter_map(Result::ok)
+        .collect()
+}
+
 /// Moves an item up (-1) or down (+1).
 pub fn playlist_move(id: i64, video_id: &str, delta: i64) {
     let items = playlist_items(id);
@@ -1105,10 +1205,15 @@ pub fn is_playlist_saved(id: &str) -> bool {
 pub struct CachedPlaylist {
     pub pinned: bool,
     pub item: crate::api::types::PlaylistItem,
+    pub name_override: Option<String>,
+    pub color: Option<u32>,
+    pub icon: Option<String>,
+    /// Custom compact-rail label; None falls back to the name's first letters.
+    pub acronym: Option<String>,
 }
 
 /// Caches the signed-in account's playlists so the sidebar can list them.
-/// Updates the stored metadata but keeps each playlist's pinned flag.
+/// Updates the stored metadata but keeps each playlist's pinned flag and appearance.
 pub fn cache_account_playlists(list: &[crate::api::types::PlaylistItem]) {
     let conn = db().lock();
     for p in list {
@@ -1125,13 +1230,53 @@ pub fn cache_account_playlists(list: &[crate::api::types::PlaylistItem]) {
 pub fn account_playlists() -> Vec<CachedPlaylist> {
     let conn = db().lock();
     let mut st = conn
-        .prepare("SELECT pinned, json FROM account_playlists ORDER BY pinned DESC, added_at")
+        .prepare("SELECT pinned, json, color, icon, name_override, acronym FROM account_playlists ORDER BY pinned DESC, added_at")
         .unwrap();
-    st.query_map([], |r| Ok((r.get::<_, i64>(0)? != 0, r.get::<_, String>(1)?)))
-        .unwrap()
-        .filter_map(Result::ok)
-        .filter_map(|(pinned, j)| serde_json::from_str(&j).ok().map(|item| CachedPlaylist { pinned, item }))
-        .collect()
+    st.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)? != 0,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<i64>>(2)?.map(|c| c as u32),
+            r.get::<_, Option<String>>(3)?,
+            r.get::<_, Option<String>>(4)?,
+            r.get::<_, Option<String>>(5)?.filter(|a| !a.trim().is_empty()),
+        ))
+    })
+    .unwrap()
+    .filter_map(Result::ok)
+    .filter_map(|(pinned, j, color, icon, name_override, acronym)| {
+        serde_json::from_str(&j)
+            .ok()
+            .map(|item| CachedPlaylist { pinned, item, name_override, color, icon, acronym })
+    })
+    .collect()
+}
+
+/// (color, icon, name override, acronym) chosen for an account playlist.
+pub fn account_playlist_appearance(id: &str) -> (Option<u32>, Option<String>, Option<String>, Option<String>) {
+    db().lock()
+        .query_row("SELECT color, icon, name_override, acronym FROM account_playlists WHERE playlist_id=?1", [id], |r| {
+            Ok((r.get::<_, Option<i64>>(0)?.map(|c| c as u32), r.get(1)?, r.get(2)?, r.get::<_, Option<String>>(3)?.filter(|a| !a.trim().is_empty())))
+        })
+        .optional()
+        .ok()
+        .flatten()
+        .unwrap_or((None, None, None, None))
+}
+
+/// Stores the appearance even before the playlist has been cached (a playlist
+/// opened from a link may come before the sidebar list does).
+pub fn account_playlist_set_appearance(id: &str, name: Option<&str>, color: Option<u32>, icon: Option<&str>, acronym: Option<&str>) {
+    let conn = db().lock();
+    let _ = conn.execute(
+        "INSERT INTO account_playlists(playlist_id, json, pinned, added_at) VALUES (?1, '{}', 0, ?2)
+         ON CONFLICT(playlist_id) DO NOTHING",
+        params![id, crate::api::json::now()],
+    );
+    let _ = conn.execute(
+        "UPDATE account_playlists SET name_override=?2, color=?3, icon=?4, acronym=?5 WHERE playlist_id=?1",
+        params![id, name, color.map(|c| c as i64), icon, acronym.map(str::trim).filter(|a| !a.is_empty())],
+    );
 }
 
 pub fn is_playlist_pinned(id: &str) -> bool {
@@ -1215,6 +1360,64 @@ pub fn rating(video_id: &str) -> i8 {
 
 pub fn set_rating(video_id: &str, r: i8) {
     kv_set(&format!("rating:{video_id}"), &r.to_string());
+}
+
+#[cfg(test)]
+mod appearance_tests {
+    use super::*;
+
+    #[test]
+    fn profile_icon_update_round_trips() {
+        let id = create_profile("appearance profile test", 0x123456);
+        let p = profiles().into_iter().find(|p| p.id == id).unwrap();
+        assert_eq!(p.icon, "folder");
+        profile_update(id, "appearance profile test renamed", 0xabcdef, "palette", Some("APT"));
+        let p = profiles().into_iter().find(|p| p.id == id).unwrap();
+        assert_eq!(p.acronym.as_deref(), Some("APT"));
+        assert_eq!(p.name, "appearance profile test renamed");
+        assert_eq!(p.color, 0xabcdef);
+        assert_eq!(p.icon, "palette");
+        delete_profile(id);
+    }
+
+    #[test]
+    fn local_playlist_appearance_updates_and_protected_name_stays() {
+        let id = playlist_create("appearance playlist test");
+        let p = playlists().into_iter().find(|p| p.id == id).unwrap();
+        assert_eq!((p.color, p.icon), (None, None));
+        playlist_update(id, "appearance playlist test renamed", Some(0x112233), Some("list-video"), Some("APL"));
+        let p = playlists().into_iter().find(|p| p.id == id).unwrap();
+        assert_eq!(p.name, "appearance playlist test renamed");
+        assert_eq!(p.color, Some(0x112233));
+        assert_eq!(p.icon.as_deref(), Some("list-video"));
+        assert_eq!(p.acronym.as_deref(), Some("APL"));
+
+        db().lock().execute("UPDATE playlists SET protected=1 WHERE id=?1", [id]).unwrap();
+        playlist_update(id, "should not rename", Some(0x445566), None, None);
+        let p = playlists().into_iter().find(|p| p.id == id).unwrap();
+        assert_eq!(p.name, "appearance playlist test renamed");
+        assert_eq!(p.color, Some(0x445566));
+        assert_eq!(p.icon, None);
+        playlist_delete(id);
+    }
+
+    #[test]
+    fn account_playlist_appearance_round_trips() {
+        let id = "test-appearance-account-playlist";
+        assert_eq!(account_playlist_appearance(id), (None, None, None, None));
+        account_playlist_set_appearance(id, Some("My title"), Some(0x654321), Some("star"), Some("MTP"));
+        assert_eq!(account_playlist_appearance(id), (Some(0x654321), Some("star".into()), Some("My title".into()), Some("MTP".into())));
+        // caching the playlist keeps the chosen appearance
+        let item = crate::api::types::PlaylistItem { id: id.into(), title: "Remote title".into(), ..Default::default() };
+        cache_account_playlists(&[item]);
+        assert_eq!(account_playlist_appearance(id), (Some(0x654321), Some("star".into()), Some("My title".into()), Some("MTP".into())));
+        let cached = account_playlists().into_iter().find(|p| p.item.id == id).unwrap();
+        assert_eq!(cached.color, Some(0x654321));
+        assert_eq!(cached.name_override.as_deref(), Some("My title"));
+        account_playlist_set_appearance(id, None, Some(0x111111), None, None);
+        assert_eq!(account_playlist_appearance(id), (Some(0x111111), None, None, None));
+        db().lock().execute("DELETE FROM account_playlists WHERE playlist_id=?1", [id]).unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -1317,5 +1520,23 @@ mod progress_queue_tests {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         assert_eq!(read(), Some(77.0));
+    }
+}
+
+#[cfg(test)]
+mod playlist_tests {
+    use super::*;
+
+    #[test]
+    fn playlists_containing_lists_only_the_playlists_that_hold_the_video() {
+        let v = crate::api::types::VideoItem { id: "in-some-playlists-test".into(), ..Default::default() };
+        let holding = playlist_create("holding the test video");
+        let other = playlist_create("not holding the test video");
+        playlist_add(holding, &v);
+        let got = playlists_containing(&v.id);
+        assert!(got.iter().any(|(id, name)| *id == holding && name == "holding the test video"));
+        assert!(!got.iter().any(|(id, _)| *id == other));
+        playlist_delete(holding);
+        playlist_delete(other);
     }
 }

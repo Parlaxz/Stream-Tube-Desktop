@@ -3,7 +3,7 @@ use crate::i18n::{t, tf};
 use crate::api::types::*;
 use crate::player::controller::player;
 use crate::store;
-use crate::ui::app::{Route, confirm, navigate, prompt_text};
+use crate::ui::app::{AppearanceTarget, Route, confirm, navigate, open_appearance_dialog};
 use crate::ui::cards::*;
 use crate::ui::widgets::*;
 use crate::ui::*;
@@ -36,6 +36,7 @@ impl PlaylistPage {
     pub fn remote(id: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut s = Self::base(Source::Remote(id.clone()));
         s.make_filter(window, cx);
+        let appearance_id = id.clone();
         cx.spawn(async move |this, cx| {
             let res = blocking(move || {
                 let own = matches!(id.as_str(), "WL" | "LL") || id.starts_with("LL");
@@ -55,6 +56,9 @@ impl PlaylistPage {
                     Ok((p, authed)) => {
                         this.authed = authed;
                         this.title = p.info.title.clone();
+                        if let Some(name) = store::account_playlist_appearance(&appearance_id).2.filter(|n| !n.trim().is_empty()) {
+                            this.title = name;
+                        }
                         this.owner = p.info.channel_name.clone().map(|n| (n, p.info.channel_id.clone()));
                         this.count_text = p.info.video_count_text.clone();
                         this.description = p.description.clone();
@@ -393,6 +397,32 @@ impl Render for PlaylistPage {
                         let vids = this.videos.ready().cloned().unwrap_or_default();
                         crate::downloads::start_many(vids, cx);
                     })))
+                    .child(
+                        icon_button("pl-appearance", "pencil", cx)
+                            .bg(p.chip)
+                            .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new(t("Edit appearance")).build(window, cx))
+                            .on_click(cx.listener(|this, _, window, cx| match &this.source {
+                                Source::Local(id) => {
+                                    let pl = store::playlists().into_iter().find(|p| p.id == *id);
+                                    let name = pl.as_ref().map(|p| p.name.clone()).unwrap_or_else(|| this.title.clone());
+                                    let color = pl.as_ref().and_then(|p| p.color).unwrap_or(0);
+                                    let icon = pl.as_ref().and_then(|p| p.icon.clone()).unwrap_or_else(|| "list-video".into());
+                                    open_appearance_dialog(AppearanceTarget::LocalPlaylist(*id), name, color, icon, window, cx);
+                                }
+                                Source::Remote(pid) => {
+                                    let (color, icon, name_override, ..) = store::account_playlist_appearance(pid);
+                                    let name = name_override.unwrap_or_else(|| this.title.clone());
+                                    open_appearance_dialog(
+                                        AppearanceTarget::AccountPlaylist(pid.clone()),
+                                        name,
+                                        color.unwrap_or(0x3ea6ff),
+                                        icon.unwrap_or_else(|| "list-video".into()),
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            })),
+                    )
                     .child(icon_button("pl-share", "share-2", cx).bg(p.chip).on_click(cx.listener(|this, _, _, cx| {
                         if let Source::Remote(id) = &this.source {
                             copy_to_clipboard(format!("https://www.youtube.com/playlist?list={id}"), cx);
@@ -411,13 +441,7 @@ impl Render for PlaylistPage {
                         d.child(pill("pl-rm-watched", Some("list-x"), "Remove watched", cx).on_click(cx.listener(|this, _, window, cx| this.remove_watched(window, cx))))
                     })
                     .when_some(local_id.filter(|_| !self.protected), |d, id| {
-                        d.child(icon_button("pl-rename", "pencil", cx).bg(p.chip).on_click(cx.listener(move |_, _, window, cx| {
-                            prompt_text("Rename playlist", "Name", window, cx, move |name, _, cx| {
-                                store::playlist_rename(id, &name);
-                                cx.refresh_windows();
-                            });
-                        })))
-                        .child(icon_button("pl-del", "trash-2", cx).bg(p.chip).on_click(move |_, window, cx| {
+                        d.child(icon_button("pl-del", "trash-2", cx).bg(p.chip).on_click(move |_, window, cx| {
                             confirm("Delete playlist?", "This cannot be undone.", "Delete", window, cx, move |window, cx| {
                                 store::playlist_delete(id);
                                 navigate(Route::Library, window, cx);
@@ -516,7 +540,7 @@ impl Render for PlaylistPage {
                             cx,
                         )))
                         .when_some(local_id, |d, lid| {
-                            let (a, b, c) = (v.id.clone(), v.id.clone(), v.id.clone());
+                            let (a, b) = (v.id.clone(), v.id.clone());
                             d.child(
                                 div()
                                     .flex()
@@ -532,10 +556,12 @@ impl Render for PlaylistPage {
                                         cx.notify();
                                     }))),
                             )
-                            .child(icon_button(SharedString::from(format!("rm-{i}")), "trash-2", cx).on_click(cx.listener(move |this, _, _, cx| {
-                                store::playlist_remove(lid, &c);
-                                this.reload_local();
-                                cx.notify();
+                        })
+                        .when(editable, |d| {
+                            let rid = v.id.clone();
+                            d.child(icon_button(SharedString::from(format!("plx-{i}")), "x", cx).on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.remove_video(rid.clone(), cx);
                             })))
                         });
                     col = col.child(row);

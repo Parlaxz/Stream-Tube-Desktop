@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.13.0
+
+### Sidebar
+
+- The collapsed rail is built from the sidebar menu: History has its own entry, and profiles, account playlists and subscriptions show their icon plus a short label.
+- Rail items are slimmer, with tighter vertical padding.
+- Settings → Custom Features has a **Sidebar** card with a toggle for every sidebar part (Home, Shorts, Subscriptions, History, Playlists, Downloads, Profiles, account playlists, subscriptions list, You), so each part hides in both the full sidebar and the rail.
+- The same card sets the compact-rail label length (**1–8 letters**, default 3) and an **Always show playlist button** switch.
+- Right-clicking a profile or playlist (sidebar, Subscriptions page, playlist page) opens the appearance dialog, which now also edits a custom **Short label** for the rail. Empty means automatic.
+- Subscribed channels can be **pinned**: pinned channels sort first in the sidebar and rail. Pin from the Channels page **...** menu or the channel page **...** menu.
+
+### Player
+
+- The mouse wheel over the speed control (**− 1x +**) raises and lowers playback speed using the existing Increase/Decrease step settings; touchpads scale smoothly. Wheel elsewhere still controls volume.
+- The speed buttons, the speed keys (D/S/R/G by default) and the wheel all show the same top-center speed popup (for example `1.5x`).
+- The **In these playlists** button under videos reads **playlist**, uses the accent color when the video is in a playlist and a grey chip otherwise, and an option shows it under every video. Clicking opens the same playlists dialog.
+
+### Fixed
+
+- Arabic video titles render across wrapped lines instead of disappearing on word-flex rows.
+- Search suggestions fill the box with the down arrow without refreshing results until you keep typing.
+- The channel avatar hover ring stays circular.
+- Playlist pages have an X button that removes the video from that playlist.
+- Up next titles show hover tooltips.
+- Channel pages sort Videos by Latest, Oldest and Popular.
+- Below 1000 px the top bar folds non-essential controls into a 3-dot menu, keeping close, minimize, maximize, settings and profile visible.
+- Below 900 px the history page moves its side section into horizontal buttons under the tabs.
+- Pinned playlists show their icon and color.
+
 ## 0.12.5
 
 ### Tabs

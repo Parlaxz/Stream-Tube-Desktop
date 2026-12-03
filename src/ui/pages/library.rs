@@ -251,35 +251,56 @@ impl Render for HistoryPage {
         } else if entries.is_empty() {
             list = list.child(empty_state("history", if q.is_empty() { "Your watch history is empty" } else { "No matches" }, "", cx));
         }
-        let side = div()
+        // Below this width the side controls wrap into a row under the tabs.
+        let narrow = width < px(900.);
+        let search = div()
             .flex()
-            .flex_col()
-            .gap_4()
-            .w(px(320.))
-            .flex_none()
-            .child(div().flex().items_center().gap_2().border_b_1().border_color(p.border).pb_1().child(icon("search").size_4().text_color(p.text2)).child(Input::new(&self.filter).appearance(false).cleanable(true)))
-            .child(
-                pill("h-clear", Some("trash-2"), "Clear all watch history", cx).on_click(|_, window, cx| {
-                    confirm("Clear watch history?", "All watch history on this device and resume positions will be deleted.", "Clear", window, cx, |_, cx| {
-                        store::history_clear();
-                        cx.default_global::<Watched>().0.clear();
-                        crate::ui::app::refresh_all_pages(cx);
-                    });
-                }),
-            )
-            .child(
-                pill("h-pause", Some(if s.history_enabled { "pause" } else { "play" }), if s.history_enabled { "Pause watch history" } else { "Turn on watch history" }, cx).on_click(cx.listener(|_, _, _, cx| {
+            .items_center()
+            .gap_2()
+            .border_b_1()
+            .border_color(p.border)
+            .pb_1()
+            .when(narrow, |d| d.flex_1().min_w(px(220.)))
+            .child(icon("search").size_4().text_color(p.text2))
+            .child(Input::new(&self.filter).appearance(false).cleanable(true));
+        let controls: Vec<AnyElement> = vec![
+            search.into_any_element(),
+            pill("h-clear", Some("trash-2"), "Clear all watch history", cx).on_click(|_, window, cx| {
+                confirm("Clear watch history?", "All watch history on this device and resume positions will be deleted.", "Clear", window, cx, |_, cx| {
+                    store::history_clear();
+                    cx.default_global::<Watched>().0.clear();
+                    crate::ui::app::refresh_all_pages(cx);
+                });
+            })
+            .into_any_element(),
+            pill("h-pause", Some(if s.history_enabled { "pause" } else { "play" }), if s.history_enabled { "Pause watch history" } else { "Turn on watch history" }, cx)
+                .on_click(cx.listener(|_, _, _, cx| {
                     store::update_settings(|s| s.history_enabled ^= true);
                     cx.notify();
-                })),
-            )
-            .child(
-                pill("h-search", Some("search-x"), "Clear search history", cx).on_click(cx.listener(|_, _, _, cx| {
+                }))
+                .into_any_element(),
+            pill("h-search", Some("search-x"), "Clear search history", cx)
+                .on_click(cx.listener(|_, _, _, cx| {
                     store::search_history_clear();
                     toast(cx, translate("Search history cleared"));
                     cx.notify();
-                })),
-            );
+                }))
+                .into_any_element(),
+        ];
+        let body = if narrow {
+            div()
+                .flex()
+                .flex_col()
+                .gap_4()
+                .child(div().flex().flex_wrap().gap_3().items_center().children(controls))
+                .child(list)
+        } else {
+            div()
+                .flex()
+                .gap_8()
+                .child(list)
+                .child(div().flex().flex_col().gap_4().w(px(320.)).flex_none().children(controls))
+        };
         page_scroll("hist-scroll", &self.scroll).child(
             div().flex().justify_center().px_6().pt_6().pb_24().child(
                 div()
@@ -289,7 +310,7 @@ impl Render for HistoryPage {
                     .gap_4()
                     .child(section_title(translate("History"), cx).text_3xl())
                     .child(tabs)
-                    .child(div().flex().gap_8().child(list).child(side)),
+                    .child(body),
             ),
         )
     }

@@ -510,6 +510,7 @@ pub fn video_card(v: &VideoItem, width: Pixels, show_channel: bool, cx: &mut App
                         div()
                             .id(SharedString::from(format!("va-{}", v.id)))
                             .flex_none()
+                            .self_start()
                             .rounded_full()
                             .border_1()
                             .border_color(p.border.opacity(0.0))
@@ -692,6 +693,7 @@ pub fn video_row(v: &VideoItem, thumb_w: Pixels, cx: &mut App) -> AnyElement {
                             .child(
                                 div()
                                     .flex_none()
+                                    .self_start()
                                     .rounded_full()
                                     .border_1()
                                     .border_color(p.border.opacity(0.0))
@@ -774,10 +776,15 @@ pub fn compact_row_with(v: &VideoItem, active: bool, on_click: Option<Arc<dyn Fn
                 .gap_1()
                 .child(
                     div()
+                        .id(SharedString::from(format!("crt-title-{}", v.id)))
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.text)
                         .line_clamp(2)
+                        .tooltip({
+                            let full_title = SharedString::from(title.clone());
+                            move |window, cx| gpui_kit::component::tooltip::Tooltip::new(full_title.clone()).max_w(px(420.)).build(window, cx)
+                        })
                         .child(crate::ui::widgets::selectable_text(format!("crt-{}", v.id), title)),
                 )
                 .child(cname_el.child(v.channel_name.clone()))

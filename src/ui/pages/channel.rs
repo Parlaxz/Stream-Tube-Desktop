@@ -21,6 +21,8 @@ pub struct ChannelPage {
     serial: u64,
     /// the channel description is shown in full
     about_open: bool,
+    /// 0 latest (API order), 1 oldest, 2 popular; videos tab only
+    sort: u8,
     _sub: Subscription,
 }
 
@@ -29,6 +31,92 @@ struct ChannelPage0 {
     info: ChannelItem,
     banner: Option<String>,
     tabs: Vec<ChannelTab>,
+}
+
+/// Display order for the videos tab. The stored list keeps the API order so
+/// continuation pages still append where the API left off.
+fn sort_videos(items: &mut [&Item], sort: u8) {
+    match sort {
+        1 => items.sort_by_key(|i| i.as_video().and_then(|v| v.published_ts).unwrap_or(i64::MAX)),
+        // Unknown counts sort after known ones.
+        2 => items.sort_by_key(|i| std::cmp::Reverse(i.as_video().and_then(|v| views_count(v.views_text.as_deref().unwrap_or_default())))),
+        _ => {}
+    }
+}
+
+/// Decimal digit value, including the non-Latin scripts YouTube can localize
+/// view counts into.
+fn digit_value(c: char) -> Option<u32> {
+    if c.is_ascii_digit() {
+        return c.to_digit(10);
+    }
+    // First code point of the common decimal digit blocks.
+    const ZERO: &[u32] = &[
+        0x0660, 0x06F0, 0x07C0, 0x0966, 0x09E6, 0x0A66, 0x0AE6, 0x0B66, 0x0BE6, 0x0C66, 0x0CE6, 0x0D66, 0x0DE6,
+        0x0E50, 0x0ED0, 0x0F20, 0x1040, 0x1090, 0x17E0, 0x1810, 0x1946, 0x19D0, 0x1A80, 0x1A90, 0x1B50, 0x1BB0,
+        0x1C40, 0x1C50, 0xA620, 0xA8D0, 0xA900, 0xA9D0, 0xA9F0, 0xAA50, 0xABF0, 0xFF10,
+    ];
+    let n = c as u32;
+    ZERO.iter().find(|&&z| n >= z && n <= z + 9).map(|z| n - z)
+}
+
+fn is_count_sep(c: char) -> bool {
+    matches!(c, ',' | '.' | '\'' | ' ' | '\u{00a0}' | '\u{202f}' | '\u{066b}' | '\u{066c}')
+}
+
+/// Rough view count from YouTube's localized text ("1.2M views",
+/// "12,345 views", "1 234 просмотра"). None when the text has no number.
+fn views_count(text: &str) -> Option<u64> {
+    let mut number = String::new();
+    let mut suffix = None;
+    for c in text.trim_start().chars() {
+        if digit_value(c).is_some() || is_count_sep(c) {
+            number.push(c);
+        } else if !number.is_empty() {
+            suffix = Some(c);
+            break;
+        }
+    }
+    while number.chars().last().is_some_and(is_count_sep) {
+        number.pop();
+    }
+    if number.is_empty() {
+        return None;
+    }
+    let scale = match suffix {
+        Some('K' | 'k') => 1e3,
+        Some('M' | 'm') => 1e6,
+        Some('B' | 'b') => 1e9,
+        _ => 1.0,
+    };
+    // "1.2M" uses the last separator as a decimal mark; "1,234 views" uses
+    // separators to group thousands.
+    let mut split = number.len();
+    if scale > 1.0 {
+        if let Some((i, _)) = number.char_indices().rev().find(|(_, c)| is_count_sep(*c)) {
+            let frac = number[i..].chars().filter(|c| digit_value(*c).is_some()).count();
+            if (1..=2).contains(&frac) {
+                split = i;
+            }
+        }
+    }
+    let (int_part, frac_part) = number.split_at(split);
+    let mut value = 0f64;
+    let mut seen = false;
+    for c in int_part.chars() {
+        if let Some(d) = digit_value(c) {
+            value = value * 10.0 + d as f64;
+            seen = true;
+        }
+    }
+    let mut place = 0.1;
+    for c in frac_part.chars() {
+        if let Some(d) = digit_value(c) {
+            value += d as f64 * place;
+            place /= 10.0;
+        }
+    }
+    seen.then(|| (value * scale).round() as u64)
 }
 
 /// Tabs shown, by kind (see ChannelTab::kind), so channels work in every content language.
@@ -57,6 +145,7 @@ impl ChannelPage {
             searching: None,
             serial: 0,
             about_open: false,
+            sort: 0,
             _sub: sub,
         };
         s.load(cx);
@@ -98,6 +187,7 @@ impl ChannelPage {
         let Some(t) = d.tabs.get(idx).cloned() else { return };
         self.tab = idx;
         self.searching = None;
+        self.sort = 0;
         self.tab_items = Load::Loading;
         self.continuation = None;
         self.serial += 1;
@@ -125,6 +215,7 @@ impl ChannelPage {
 
     fn search_channel(&mut self, q: String, cx: &mut Context<Self>) {
         self.searching = Some(q.clone());
+        self.sort = 0;
         self.tab_items = Load::Loading;
         self.continuation = None;
         self.serial += 1;
@@ -285,6 +376,14 @@ impl Render for ChannelPage {
                                                 let _ = open::that(format!("https://www.youtube.com/channel/{id}"));
                                             }),
                                         ];
+                                        if subscribed {
+                                            let cid = info2.id.clone();
+                                            let pinned = store::subscriptions().into_iter().find(|s| s.channel_id == cid).map(|s| s.pinned).unwrap_or(false);
+                                            items.push(MenuItem::new(if pinned { "pin-off" } else { "pin" }, if pinned { t("Unpin channel") } else { t("Pin channel") }, move |_, cx| {
+                                                store::set_channel_pinned(&cid, !pinned);
+                                                cx.refresh_windows();
+                                            }));
+                                        }
                                         if blocked {
                                             items.push(MenuItem::new("circle-check", t("Unblock channel"), move |_, cx| {
                                                 let id = info3.id.clone();
@@ -337,17 +436,21 @@ impl Render for ChannelPage {
                 .child(Input::new(&self.search).appearance(false).cleanable(true)),
         );
         let tab_kind = d.tabs.get(self.tab).map(|t| t.kind.clone()).unwrap_or_default();
+        let sortable = tab_kind == "videos" && self.searching.is_none();
         let body: AnyElement = match &self.tab_items {
             Load::Loading => spinner(cx).into_any_element(),
             Load::Error(e) => error_state(e, cx).into_any_element(),
             Load::Ready(items) => {
-                let items: Vec<&Item> = items
+                let mut items: Vec<&Item> = items
                     .iter()
                     .filter(|i| match i {
                         Item::Video(v) => !store::is_filtered(v, &s) || store::settings_snapshot().blocked_channels.iter().any(|(c, _)| Some(c) == v.channel_id.as_ref()),
                         _ => true,
                     })
                     .collect();
+                if sortable {
+                    sort_videos(&mut items, self.sort);
+                }
                 if items.is_empty() {
                     empty_state("video-off", "This channel has no content here", "", cx).into_any_element()
                 } else if tab_kind == "shorts" && self.searching.is_none() {
@@ -355,7 +458,19 @@ impl Render for ChannelPage {
                     grid(items.iter().filter_map(|i| i.as_video()).map(|v| shorts_card(v, w, cx)).collect(), width).into_any_element()
                 } else {
                     let (_, w) = grid_columns(width, 280.0, window.rem_size());
-                    let mut col = div().flex().flex_col().gap_6().child(grid(items.iter().map(|i| grid_item(i, w, tab_kind == "featured" || self.searching.is_some(), cx)).collect(), width));
+                    let mut col = div().flex().flex_col().gap_6();
+                    if sortable {
+                        let sort = self.sort;
+                        let mut bar = div().flex().items_center().gap_2();
+                        for (k, label) in [(0u8, "Latest"), (1, "Oldest"), (2, "Popular")] {
+                            bar = bar.child(chip(SharedString::from(format!("ch-sort-{k}")), t(label), sort == k, cx).on_click(cx.listener(move |this, _, _, cx| {
+                                this.sort = k;
+                                cx.notify();
+                            })));
+                        }
+                        col = col.child(bar);
+                    }
+                    col = col.child(grid(items.iter().map(|i| grid_item(i, w, tab_kind == "featured" || self.searching.is_some(), cx)).collect(), width));
                     if self.loading_more {
                         col = col.child(spinner(cx));
                     }
@@ -374,5 +489,36 @@ impl Render for ChannelPage {
                     .child(div().w(width).flex().flex_col().gap_4().child(header).child(tabs).child(body)),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{sort_videos, views_count};
+    use crate::api::types::{Item, VideoItem};
+
+    fn video(id: &str, ts: Option<i64>, views: Option<&str>) -> Item {
+        Item::Video(VideoItem { id: id.into(), published_ts: ts, views_text: views.map(str::to_string), ..Default::default() })
+    }
+
+    #[test]
+    fn view_counts_parse_localized_text() {
+        assert_eq!(views_count("1.2M views"), Some(1_200_000));
+        assert_eq!(views_count("12K views"), Some(12_000));
+        assert_eq!(views_count("1,234,567 views"), Some(1_234_567));
+        assert_eq!(views_count("1 234 просмотра"), Some(1234));
+        assert_eq!(views_count("١٢٬٣٤٥ مشاهدة"), Some(12_345));
+        assert_eq!(views_count("No views"), None);
+    }
+
+    #[test]
+    fn popular_and_oldest_put_unknown_values_last() {
+        let items = [video("a", Some(30), Some("5K views")), video("b", None, None), video("c", Some(10), Some("1.2M views"))];
+        let mut refs: Vec<&Item> = items.iter().collect();
+        let ids = |v: &[&Item]| v.iter().map(|i| i.as_video().unwrap().id.clone()).collect::<Vec<_>>();
+        sort_videos(&mut refs, 2);
+        assert_eq!(ids(&refs), ["c", "a", "b"]);
+        sort_videos(&mut refs, 1);
+        assert_eq!(ids(&refs), ["c", "a", "b"]);
     }
 }

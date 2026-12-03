@@ -607,10 +607,53 @@ fn open_link(url: &str, window: &mut Window, cx: &mut App) {
     }
 }
 
+/// True when the text has a right-to-left script: Arabic, Hebrew, Syriac,
+/// Thaana, NKo, Samaritan, Mandaic or Adlam, including Arabic presentation forms.
+fn has_rtl_script(text: &str) -> bool {
+    text.chars().any(|c| {
+        matches!(
+            c as u32,
+            0x0590..=0x05FF // Hebrew
+            | 0x0600..=0x06FF // Arabic
+            | 0x0700..=0x07FF // Syriac, Thaana, NKo
+            | 0x0800..=0x085F // Samaritan, Mandaic
+            | 0x0870..=0x08FF // Arabic Extended-B/C
+            | 0xFB50..=0xFDFF // Arabic Presentation Forms-A
+            | 0xFE70..=0xFEFF // Arabic Presentation Forms-B
+            | 0x10E80..=0x10EBF // Yezidi
+            | 0x1E900..=0x1E95F // Adlam
+        )
+    })
+}
+
 /// Plain selectable text for titles and labels. Comments and descriptions get
 /// this through `rich_text`; plain `div().child(String)` is not selectable.
 pub fn selectable_text(id: impl Into<ElementId>, text: impl Into<SharedString>) -> AnyElement {
     let raw = text.into();
+    let full = raw.to_string();
+    // gpui-base's TextView measures each wrapped line by `x_for_index(end) -
+    // x_for_index(start)`, but glyph positions in a right-to-left line run from
+    // right to left, so that width is wrong (one glyph, or negative). A long
+    // Arabic title then stays on one line and paints off the right edge, leaving
+    // one glyph visible. Plain GPUI text shapes RTL correctly but wraps it
+    // wrong too, so lay the words out in a right-to-left wrapping flex row.
+    if has_rtl_script(&raw) {
+        // GPUI wraps a long RTL line by a wrong width, so lay the words out in
+        // a right-to-left wrapping flex row instead. Each word keeps its own
+        // shaping, and the container wraps at the real available width.
+        let words: Vec<String> = raw.split_whitespace().map(str::to_string).collect();
+        return div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .flex_row_reverse()
+            .gap_1()
+            .children(words.into_iter().map(|w| div().child(w)))
+            .on_mouse_down(MouseButton::Right, move |ev: &MouseDownEvent, window, cx| {
+                text_menu(full.clone(), Vec::new(), ev, window, cx)
+            })
+            .into_any_element();
+    }
     let escaped = raw
         .replace('\\', "\\\\")
         .replace('*', "\\*")
@@ -619,7 +662,6 @@ pub fn selectable_text(id: impl Into<ElementId>, text: impl Into<SharedString>) 
         .replace('[', "\\[")
         .replace(']', "\\]")
         .replace('#', "\\#");
-    let full = raw.to_string();
     div()
         .w_full()
         .child(gpui_kit::base::TextView::markdown(id, escaped).selectable(true))
@@ -791,6 +833,22 @@ pub fn comment_body(id: impl Into<SharedString>, c: &crate::api::types::Comment,
             d.child(img(SharedUri::from(url)).id(SharedString::from(format!("{id}-img"))).w(px(w)).h(px(h)).rounded_lg().object_fit(ObjectFit::Contain))
         })
         .into_any_element()
+}
+
+#[cfg(test)]
+mod rtl_tests {
+    use super::has_rtl_script;
+
+    #[test]
+    fn classifies_right_to_left_titles() {
+        assert!(has_rtl_script("مرحبا"));
+        assert!(has_rtl_script("أفضل ١٠ نصائح لتعلم البرمجة من الصفر حتى الاحتراف في عام واحد فقط"));
+        assert!(has_rtl_script("Hello مرحبا"));
+        assert!(has_rtl_script("שלום"));
+        assert!(!has_rtl_script("Hello, world"));
+        assert!(!has_rtl_script("1 2 3"));
+        assert!(!has_rtl_script(""));
+    }
 }
 
 #[cfg(test)]

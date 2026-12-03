@@ -790,6 +790,79 @@ impl SettingsPage {
                         ),
                     ),
             )
+            .child(
+                card(cx)
+                    .child(
+                        div()
+                            .pt_2()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text)
+                            .child("Sidebar"),
+                    )
+                    .child(row("Show Home", "Show Home in the sidebar", switch("side-home", s.sidebar_home, |s, v| s.sidebar_home = v, cx), cx))
+                    .child(row("Show Shorts", "Show Shorts in the sidebar", switch("side-shorts", s.sidebar_shorts, |s, v| s.sidebar_shorts = v, cx), cx))
+                    .child(row(
+                        "Show Subscriptions",
+                        "Show Subscriptions in the sidebar",
+                        switch("side-subs", s.sidebar_subscriptions, |s, v| s.sidebar_subscriptions = v, cx),
+                        cx,
+                    ))
+                    .child(row("Show History", "Show History in the sidebar", switch("side-hist", s.sidebar_history, |s, v| s.sidebar_history = v, cx), cx))
+                    .child(row("Show You", "Show the You section in the sidebar", switch("side-you", s.sidebar_you, |s, v| s.sidebar_you = v, cx), cx))
+                    .child(row(
+                        "Show Playlists",
+                        "Show Playlists in the sidebar",
+                        switch("side-pl", s.sidebar_playlists, |s, v| s.sidebar_playlists = v, cx),
+                        cx,
+                    ))
+                    .child(row(
+                        "Show Downloads",
+                        "Show Downloads in the sidebar",
+                        switch("side-dl", s.sidebar_downloads, |s, v| s.sidebar_downloads = v, cx),
+                        cx,
+                    ))
+                    .child(row("Show Profiles", "Show Profiles in the sidebar", switch("side-prof", s.sidebar_profiles, |s, v| s.sidebar_profiles = v, cx), cx))
+                    .child(row(
+                        "Show account playlists",
+                        "Show account playlists in the sidebar",
+                        switch("side-ytpl", s.sidebar_account_playlists, |s, v| s.sidebar_account_playlists = v, cx),
+                        cx,
+                    ))
+                    .child(row(
+                        "Show subscriptions list",
+                        "Show the channel subscriptions list in the sidebar",
+                        switch("side-subs-list", s.sidebar_subs_list, |s, v| s.sidebar_subs_list = v, cx),
+                        cx,
+                    ))
+                    .child(row(
+                        "Short labels",
+                        "Letters used for profile, playlist and channel names in the compact sidebar",
+                        self.choice(
+                            "side-acronym",
+                            &[
+                                (1u32, "1 letters"),
+                                (2, "2 letters"),
+                                (3, "3 letters"),
+                                (4, "4 letters"),
+                                (5, "5 letters"),
+                                (6, "6 letters"),
+                                (7, "7 letters"),
+                                (8, "8 letters"),
+                            ],
+                            s.sidebar_acronym_len.clamp(1, 8),
+                            |s, v| s.sidebar_acronym_len = v.clamp(1, 8),
+                            cx,
+                        ),
+                        cx,
+                    ))
+                    .child(row(
+                        "Always show playlist button",
+                        "Show the playlist button under every video, not only when the video is in a playlist",
+                        switch("side-inpl", s.in_playlists_always, |s, v| s.in_playlists_always = v, cx),
+                        cx,
+                    )),
+            )
     }
 
     fn premium(&self, cx: &mut Context<Self>) -> Div {
