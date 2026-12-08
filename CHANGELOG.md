@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.0.0
+
+### Upstream
+
+- Desktop code updated through upstream 1.0.6: newer stream extraction with AV1 preference, resume and watch-history reporting fixes, browser sign-in fixes, stronger network fallbacks, and download and import improvements.
+- YouTube's JavaScript challenge can be solved with bundled QuickJS when no Deno or Node.js is installed.
+
+### This fork
+
+- Volume scroll, per-video volume boost and buffer controls, the speed wheel popup and caption styling stay as before.
+- Sidebar and rail customization, pinned channels, tabs with reopened-tab history, Social, rooms, tray, media keys and the fork updater are kept.
+
+### Notes
+
+- Upstream's rewritten player menus, watch page and subscriptions page are not ported yet; this release keeps the fork's versions.
+
 ## 0.13.0
 
 ### Sidebar
