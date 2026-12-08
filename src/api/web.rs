@@ -34,8 +34,33 @@ fn session() -> &'static Mutex<Option<Session>> {
     static S: OnceLock<Mutex<Option<Session>>> = OnceLock::new();
     S.get_or_init(|| {
         let s: Option<Session> = crate::store::kv_get("web_session").and_then(|s| serde_json::from_str(&s).ok());
-        Mutex::new(s.filter(|s| has_login(&s.cookies)))
+        let loaded = s.filter(|s| has_login(&s.cookies));
+        if loaded.is_some() {
+            *identity_state().lock() = Some(Arc::new(()));
+        }
+        Mutex::new(loaded)
     })
+}
+
+/// Token for the session currently connected, so callers can notice a switch.
+fn identity_state() -> &'static Mutex<Option<Arc<()>>> {
+    static I: OnceLock<Mutex<Option<Arc<()>>>> = OnceLock::new();
+    I.get_or_init(|| Mutex::new(None))
+}
+
+/// The current browser session's identity, for API calls that must not cross
+/// into a different account.
+pub(crate) fn session_identity() -> Option<Arc<()>> {
+    session().lock().as_ref()?;
+    identity_state().lock().clone()
+}
+
+/// Like [`web_call`], but fails when the browser session was switched since
+/// `identity` was handed out.
+pub(crate) fn web_call_for_session(identity: &Arc<()>, endpoint: &str, body: Value) -> Result<Value> {
+    let current = session_identity().ok_or_else(|| anyhow!("browser sign-in not connected"))?;
+    anyhow::ensure!(Arc::ptr_eq(&current, identity), "browser session changed");
+    web_call(endpoint, body)
 }
 
 fn save(s: &Option<Session>) {
@@ -60,6 +85,7 @@ pub fn disconnect() {
     let mut s = session().lock();
     *s = None;
     save(&s);
+    *identity_state().lock() = None;
 }
 
 /// Stores a set of youtube.com cookies and checks they belong to a signed-in account.
@@ -71,10 +97,12 @@ fn connect(cookies: BTreeMap<String, String>) -> Result<String> {
         let mut s = session().lock();
         *s = Some(Session { cookies, account: None });
     }
+    *identity_state().lock() = Some(Arc::new(()));
     let name = match fetch_account_name() {
         Ok(n) => n,
         Err(e) => {
             *session().lock() = None;
+            *identity_state().lock() = None;
             return Err(e.context("YouTube didn't accept the session"));
         }
     };

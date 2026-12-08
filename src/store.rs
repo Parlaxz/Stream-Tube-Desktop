@@ -111,6 +111,8 @@ pub struct Settings {
     /// The user picked (or accepted) the download folder; until then the first download asks.
     pub download_dir_chosen: bool,
     pub download_format: String,
+    /// Custom download file name; empty uses the video's title.
+    pub download_name: String,
     pub external_player: String,
     // appearance / player customization
     pub ui_scale: f32,
@@ -178,6 +180,8 @@ pub struct Settings {
     pub feed_group_by_day: bool,
     /// audio equalizer preset ("flat", "bass", "voice", "treble", "warm")
     pub eq_preset: String,
+    /// show the creator's own title when opening a video
+    pub original_video_titles: bool,
     /// keep the tab bar visible even when only one tab is open
     pub always_show_tab_bar: bool,
     // Social: what activity friends can see. All off by default.
@@ -290,6 +294,7 @@ impl Default for Settings {
                 .unwrap_or_default(),
             download_dir_chosen: false,
             download_format: "1080".into(),
+            download_name: String::new(),
             external_player: String::new(),
             ui_scale: 1.0,
             density: "default".into(),
@@ -323,6 +328,7 @@ impl Default for Settings {
             show_windowed_fullscreen_button: true,
             show_fullscreen_button: true,
             eq_preset: "flat".into(),
+            original_video_titles: false,
             always_show_tab_bar: false,
             shorts_preload: 1,
             shorts_yt_layout: false,

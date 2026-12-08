@@ -628,7 +628,7 @@ fn has_rtl_script(text: &str) -> bool {
 
 /// Plain selectable text for titles and labels. Comments and descriptions get
 /// this through `rich_text`; plain `div().child(String)` is not selectable.
-pub fn selectable_text(id: impl Into<ElementId>, text: impl Into<SharedString>) -> AnyElement {
+pub fn selectable_text(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Div {
     let raw = text.into();
     let full = raw.to_string();
     // gpui-base's TextView measures each wrapped line by `x_for_index(end) -
@@ -651,8 +651,7 @@ pub fn selectable_text(id: impl Into<ElementId>, text: impl Into<SharedString>) 
             .children(words.into_iter().map(|w| div().child(w)))
             .on_mouse_down(MouseButton::Right, move |ev: &MouseDownEvent, window, cx| {
                 text_menu(full.clone(), Vec::new(), ev, window, cx)
-            })
-            .into_any_element();
+            });
     }
     let escaped = raw
         .replace('\\', "\\\\")
@@ -668,7 +667,6 @@ pub fn selectable_text(id: impl Into<ElementId>, text: impl Into<SharedString>) 
         .on_mouse_down(MouseButton::Right, move |ev: &MouseDownEvent, window, cx| {
             text_menu(full.clone(), Vec::new(), ev, window, cx)
         })
-        .into_any_element()
 }
 
 /// Trusted Markdown (no escaping): headings, lists and code blocks render as

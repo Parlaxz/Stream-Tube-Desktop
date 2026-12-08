@@ -34,6 +34,108 @@ fn channel_id_from_url(u: &str) -> Option<String> {
     (id.len() == 24).then_some(id)
 }
 
+fn is_channel_id(id: &str) -> bool {
+    id.len() == 24 && id.starts_with("UC") && id[2..].chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+/// Channels blocked in FreeTube, read from its `settings.db`. NeDB keeps one JSON
+/// record per line, and `channelsHidden` holds a JSON string of channel objects
+/// (older versions stored plain channel ID strings).
+pub fn freetube_blocked_channels(text: &str) -> Vec<(String, String)> {
+    let mut channels: Vec<(String, String)> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(record) = serde_json::from_str::<Value>(line) else { continue };
+        if record.get("_id").and_then(Value::as_str) != Some("channelsHidden") {
+            continue;
+        }
+        let value = match record.get("value") {
+            Some(Value::String(s)) => serde_json::from_str::<Value>(s).ok(),
+            Some(v) => Some(v.clone()),
+            None => None,
+        };
+        let Some(Value::Array(entries)) = value else { continue };
+        // NeDB keeps old versions of a record in the same file: the last one
+        // wins. A malformed latest revision is skipped above, so the previous
+        // valid one stays rather than wiping the list.
+        channels.clear();
+        for entry in entries {
+            let (id, name) = match entry {
+                Value::String(id) => (id, String::new()),
+                Value::Object(o) => (
+                    o.get("name").and_then(Value::as_str).unwrap_or_default().to_string(),
+                    o.get("preferredName").and_then(Value::as_str).unwrap_or_default().to_string(),
+                ),
+                _ => continue,
+            };
+            let id = id.trim().to_string();
+            if !is_channel_id(&id) || channels.iter().any(|(c, _)| *c == id) {
+                continue;
+            }
+            let name = if name.trim().is_empty() { id.clone() } else { name.trim().to_string() };
+            channels.push((id, name));
+        }
+    }
+    channels
+}
+
+/// Replaces placeholder names (legacy FreeTube entries store only the ID) with
+/// the local subscription name when the channel is followed.
+fn fill_legacy_names(channels: &mut [(String, String)], known: impl Iterator<Item = (String, String)>) {
+    let known: std::collections::HashMap<String, String> = known.collect();
+    for (id, name) in channels {
+        if name == id {
+            if let Some(subscribed) = known.get(id) {
+                *name = subscribed.clone();
+            }
+        }
+    }
+}
+
+/// FreeTube's settings.db is a few kilobytes of settings, so a larger file is
+/// the wrong pick (a video, another app's database) and is not loaded.
+const MAX_FREETUBE_DB: u64 = 16 * 1024 * 1024;
+
+/// Reads at most `max` bytes; a longer file is an error instead of a large
+/// allocation.
+fn read_capped(path: &Path, max: u64) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    let read = std::fs::File::open(path)?.take(max + 1).read_to_end(&mut buf)?;
+    anyhow::ensure!(read as u64 <= max, "not a FreeTube settings.db: the file is larger than {} MB", max / (1024 * 1024));
+    Ok(buf)
+}
+
+/// Adds the channels blocked in FreeTube to Settings → Content filters and
+/// returns how many were new.
+pub fn import_freetube_blocked_channels(path: &Path) -> Result<usize> {
+    let raw = read_capped(path, MAX_FREETUBE_DB)?;
+    let text = String::from_utf8_lossy(&raw);
+    let mut channels = freetube_blocked_channels(&text);
+    if channels.is_empty() {
+        return Ok(0);
+    }
+    if channels.iter().any(|(id, name)| id == name) {
+        fill_legacy_names(
+            &mut channels,
+            store::subscriptions().into_iter().map(|s| (s.channel_id, s.name)),
+        );
+    }
+    let mut added = 0;
+    store::update_settings(|s| {
+        for (id, name) in channels {
+            if !s.blocked_channels.iter().any(|(c, _)| *c == id) {
+                s.blocked_channels.push((id, name));
+                added += 1;
+            }
+        }
+    });
+    Ok(added)
+}
+
 pub fn import_file(path: &Path) -> Result<ImportReport> {
     let raw = std::fs::read(path)?;
     let text = String::from_utf8_lossy(&raw).trim_start_matches('\u{feff}').to_string();
@@ -63,6 +165,10 @@ pub fn import_file(path: &Path) -> Result<ImportReport> {
     if trimmed.starts_with('{') || trimmed.starts_with('[') {
         if let Ok(v) = serde_json::from_str::<Value>(&text) {
             import_json_value(&v, &mut rep)?;
+            let backup = v.get("streamtube").is_some() || v.get("ferrotube").is_some();
+            if !backup && rep.subscriptions + rep.history + rep.playlists == 0 {
+                return Err(anyhow!(crate::i18n::t("Nothing to import in this file").to_string()));
+            }
             return Ok(rep);
         }
         // FreeTube .db = newline-delimited JSON
@@ -225,8 +331,9 @@ fn import_json_value(v: &Value, rep: &mut ImportReport) -> Result<()> {
         }
         return Ok(());
     }
-    // NewPipe subscriptions
-    if let Some(subs) = v.get("subscriptions").and_then(Value::as_array) {
+    // NewPipe subscriptions (entries carry a channel "url"; a one-line FreeTube
+    // profiles.db has "id" instead and is handled further down)
+    if let Some(subs) = newpipe_subscriptions(v) {
         for s in subs {
             if let Some(id) = s["url"].as_str().and_then(channel_id_from_url) {
                 store::subscribe(&id, s["name"].as_str().unwrap_or(&id), None);
@@ -266,6 +373,11 @@ fn import_json_value(v: &Value, rep: &mut ImportReport) -> Result<()> {
     }
     import_freetube_line(v, rep);
     Ok(())
+}
+
+fn newpipe_subscriptions(v: &Value) -> Option<&Vec<Value>> {
+    let subs = v.get("subscriptions")?.as_array()?;
+    (v.get("_id").is_none() && subs.iter().any(|s| s.get("url").is_some())).then_some(subs)
 }
 
 fn existing_or_new_playlist(name: &str) -> i64 {

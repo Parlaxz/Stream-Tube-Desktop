@@ -18,8 +18,12 @@ fn web_context() -> Value {
     json!({ "client": { "clientName": "WEB", "clientVersion": WEB_VERSION, "hl": hl, "gl": gl } })
 }
 
-pub fn call(endpoint: &str, mut body: Value) -> Result<Value> {
-    body["context"] = web_context();
+pub fn call(endpoint: &str, body: Value) -> Result<Value> {
+    call_with_context(endpoint, body, web_context())
+}
+
+fn call_with_context(endpoint: &str, mut body: Value, context: Value) -> Result<Value> {
+    body["context"] = context;
     http::post_json(
         &format!("{BASE}/{endpoint}?prettyPrint=false"),
         &body,
@@ -35,12 +39,31 @@ pub fn call(endpoint: &str, mut body: Value) -> Result<Value> {
 
 /// Walks any Innertube response and collects every recognizable item plus the last continuation token.
 pub fn collect_items(v: &Value) -> Page {
+    collect_items_with_video_nodes(v, |_, _| {})
+}
+
+pub(super) fn collect_items_with_video_nodes(v: &Value, mut node: impl FnMut(&VideoItem, &Value)) -> Page {
     let mut page = Page::default();
-    walk_items(v, &mut page);
+    walk_items(v, &mut page, &mut node);
+    for item in &mut page.items {
+        match item {
+            Item::Video(v) => {
+                crate::api::json::one_line(&mut v.title);
+                crate::api::json::one_line(&mut v.channel_name);
+            }
+            Item::Channel(c) => crate::api::json::one_line(&mut c.name),
+            Item::Playlist(p) => {
+                crate::api::json::one_line(&mut p.title);
+                if let Some(name) = p.channel_name.as_mut() {
+                    crate::api::json::one_line(name);
+                }
+            }
+        }
+    }
     page
 }
 
-fn walk_items(v: &Value, page: &mut Page) {
+fn walk_items(v: &Value, page: &mut Page, node: &mut impl FnMut(&VideoItem, &Value)) {
     match v {
         Value::Object(m) => {
             for (k, c) in m {
@@ -51,21 +74,25 @@ fn walk_items(v: &Value, page: &mut Page) {
                     "videoRenderer" | "compactVideoRenderer" | "gridVideoRenderer" | "playlistVideoRenderer"
                     | "playlistPanelVideoRenderer" | "videoWithContextRenderer" => {
                         if let Some(vi) = parse_video_renderer(c) {
+                            node(&vi, c);
                             page.items.push(Item::Video(vi));
                         }
                     }
                     "reelItemRenderer" => {
                         if let Some(vi) = parse_reel_item(c) {
+                            node(&vi, c);
                             page.items.push(Item::Video(vi));
                         }
                     }
                     "shortsLockupViewModel" => {
                         if let Some(vi) = parse_shorts_lockup(c) {
+                            node(&vi, c);
                             page.items.push(Item::Video(vi));
                         }
                     }
                     "tileRenderer" => {
                         if let Some(v) = parse_tile(c) {
+                            node(&v, c);
                             page.items.push(Item::Video(v));
                         }
                     }
@@ -76,6 +103,9 @@ fn walk_items(v: &Value, page: &mut Page) {
                     }
                     "lockupViewModel" => {
                         if let Some(it) = parse_lockup(c) {
+                            if let Item::Video(video) = &it {
+                                node(video, c);
+                            }
                             page.items.push(it);
                         }
                     }
@@ -108,11 +138,11 @@ fn walk_items(v: &Value, page: &mut Page) {
                     // Skip noisy sections that duplicate items or are UI chrome.
                     "frameworkUpdates" | "topbar" | "header" | "engagementPanels" | "playerOverlays" | "menu"
                     | "endScreen" | "onResponseReceivedCommands" => {}
-                    _ => walk_items(c, page),
+                    _ => walk_items(c, page, node),
                 }
             }
         }
-        Value::Array(a) => a.iter().for_each(|c| walk_items(c, page)),
+        Value::Array(a) => a.iter().for_each(|c| walk_items(c, page, node)),
         _ => {}
     }
 }
@@ -216,6 +246,7 @@ pub(crate) fn parse_tile(t: &Value) -> Option<VideoItem> {
         published_text: published,
         is_live,
         playlist_id: show_playlist,
+        is_members_only: crate::api::json::is_members_only(t),
         ..Default::default()
     })
 }
@@ -279,6 +310,7 @@ fn parse_video_renderer(r: &Value) -> Option<VideoItem> {
         is_short,
         is_upcoming,
         playlist_id: None,
+        is_members_only: crate::api::json::is_members_only(r),
     })
 }
 
@@ -447,6 +479,7 @@ fn parse_lockup(l: &Value) -> Option<Item> {
                 is_live,
                 is_upcoming,
                 is_short,
+                is_members_only: crate::api::json::is_members_only(l),
                 ..Default::default()
             }))
         }
@@ -607,7 +640,20 @@ pub fn search(query: &str, filter: &SearchFilter) -> Result<Page> {
 
 pub fn search_continue(token: &str) -> Result<Page> {
     let r = call("search", json!({ "continuation": token }))?;
-    Ok(collect_items(&r))
+    Ok(search_continuation_page(&r))
+}
+
+fn search_continuation_page(response: &Value) -> Page {
+    let mut page = collect_items(response);
+    if let Some(commands) = response.get("onResponseReceivedCommands").and_then(Value::as_array) {
+        for items in commands
+            .iter()
+            .filter_map(|command| command.pointer("/appendContinuationItemsAction/continuationItems"))
+        {
+            walk_items(items, &mut page, &mut |_, _| {});
+        }
+    }
+    page
 }
 
 /// The Shorts player's own feed: a fresh, varied sequence each time.
@@ -802,6 +848,7 @@ pub fn channel(channel_id: &str, tab_params: Option<&str>) -> Result<ChannelPage
     let mut info = ChannelItem { id: channel_id.to_string(), ..Default::default() };
     if let Some(md) = r.pointer("/metadata/channelMetadataRenderer") {
         info.name = s(md, "/title").unwrap_or_default();
+        crate::api::json::one_line(&mut info.name);
         info.description = s(md, "/description");
         info.avatar = md.get("avatar").and_then(best_thumb);
         if let Some(ext) = s(md, "/externalId") {
@@ -842,6 +889,7 @@ pub fn channel(channel_id: &str, tab_params: Option<&str>) -> Result<ChannelPage
     }
     let mut tabs = Vec::new();
     let mut page = Page::default();
+    let mut sort_chips = Vec::new();
     if let Some(arr) = r.pointer("/contents/twoColumnBrowseResultsRenderer/tabs").and_then(Value::as_array) {
         for t in arr {
             let tr = t.get("tabRenderer").or_else(|| t.get("expandableTabRenderer"));
@@ -852,6 +900,7 @@ pub fn channel(channel_id: &str, tab_params: Option<&str>) -> Result<ChannelPage
             if selected {
                 if let Some(content) = tr.get("content") {
                     page = collect_items(content);
+                    sort_chips = parse_sort_chips(content);
                 }
             }
             if !title.is_empty() {
@@ -874,7 +923,37 @@ pub fn channel(channel_id: &str, tab_params: Option<&str>) -> Result<ChannelPage
             }
         }
     }
-    Ok(ChannelPage { info, banner, tabs, page })
+    Ok(ChannelPage { info, banner, tabs, page, sort_chips })
+}
+
+/// The Latest / Popular / Oldest chips over a channel's videos, live or Shorts grid.
+fn parse_sort_chips(content: &Value) -> Vec<SortChip> {
+    let mut out = Vec::new();
+    let mut chips = Vec::new();
+    find_all(content, "chipViewModel", &mut chips);
+    for c in chips {
+        let title = s(c, "/text").unwrap_or_default();
+        let mut tokens = Vec::new();
+        if let Some(cmd) = c.get("tapCommand") {
+            find_all(cmd, "token", &mut tokens);
+        }
+        if let (false, Some(token)) = (title.is_empty(), tokens.iter().find_map(|t| t.as_str())) {
+            out.push(SortChip { title, token: token.to_string(), selected: c.get("selected").and_then(Value::as_bool).unwrap_or(false) });
+        }
+    }
+    if out.is_empty() {
+        // the older form
+        let mut chips = Vec::new();
+        find_all(content, "chipCloudChipRenderer", &mut chips);
+        for c in chips {
+            let title = opt_text(c.get("text")).unwrap_or_default();
+            let token = c.pointer("/navigationEndpoint/continuationCommand/token").and_then(Value::as_str);
+            if let (false, Some(token)) = (title.is_empty(), token) {
+                out.push(SortChip { title, token: token.to_string(), selected: c.get("isSelected").and_then(Value::as_bool).unwrap_or(false) });
+            }
+        }
+    }
+    out
 }
 
 /// A channel tab's kind from its URL ("/@name/videos" -> "videos"). Titles follow
@@ -966,6 +1045,81 @@ pub fn playlist(playlist_id: &str) -> Result<PlaylistPage> {
     Ok(PlaylistPage { info, description, videos, continuation: page.continuation })
 }
 
+/// Upper bound on continuation requests for one playlist (~10,000 videos).
+pub const MAX_PLAYLIST_PAGES: usize = 100;
+
+/// Fetches one continuation page of a playlist and extracts its videos.
+pub fn playlist_continue(token: &str, authed: bool) -> Result<(Vec<VideoItem>, Option<String>)> {
+    let fetch = || if authed { super::auth::browse_continue(token) } else { browse_continue(token) };
+    let page = fetch().or_else(|_| fetch())?;
+    let videos = page
+        .items
+        .into_iter()
+        .filter_map(|i| match i {
+            Item::Video(v) => Some(v),
+            _ => None,
+        })
+        .collect();
+    Ok((videos, page.continuation))
+}
+
+/// Appends videos whose id is not already present in `target`, returning how many were added.
+pub fn append_unique_videos(target: &mut Vec<VideoItem>, incoming: Vec<VideoItem>) -> usize {
+    let mut seen: std::collections::HashSet<String> = target.iter().map(|v| v.id.clone()).collect();
+    let before = target.len();
+    for v in incoming {
+        if seen.insert(v.id.clone()) {
+            target.push(v);
+        }
+    }
+    target.len() - before
+}
+
+/// Tracks playlist continuation tokens while guarding against empty, repeated,
+/// or cyclic tokens and capping the total number of pages fetched.
+pub struct PlaylistPager {
+    next: Option<String>,
+    seen_tokens: std::collections::HashSet<String>,
+    pages_loaded: usize,
+    max_pages: usize,
+}
+
+impl PlaylistPager {
+    pub fn new(first: Option<String>, max_pages: usize) -> Self {
+        Self {
+            next: first.filter(|t| !t.is_empty()),
+            seen_tokens: std::collections::HashSet::new(),
+            pages_loaded: 0,
+            max_pages,
+        }
+    }
+
+    pub fn take_next(&mut self) -> Option<String> {
+        if self.pages_loaded >= self.max_pages {
+            self.next = None;
+            return None;
+        }
+        let tok = self.next.take().filter(|t| !t.is_empty())?;
+        if !self.seen_tokens.insert(tok.clone()) {
+            return None;
+        }
+        self.pages_loaded += 1;
+        Some(tok)
+    }
+
+    pub fn advance(&mut self, next: Option<String>) {
+        if self.pages_loaded >= self.max_pages {
+            self.next = None;
+            return;
+        }
+        self.next = next.filter(|t| !t.is_empty() && !self.seen_tokens.contains(t));
+    }
+
+    pub fn next_token(&self) -> Option<&str> {
+        (self.pages_loaded < self.max_pages).then_some(self.next.as_deref()).flatten()
+    }
+}
+
 // ───────────────────────── watch / next ─────────────────────────
 
 fn description_link_url(command: &Value) -> Option<String> {
@@ -1024,6 +1178,26 @@ fn description_links(attributed: &Value, text: &str) -> Vec<DescriptionLink> {
         true
     });
     links
+}
+
+/// The watch page's details, with an "Up next" column even when YouTube sends
+/// none: it does that for some videos, often past live streams with a chat
+/// replay (#350), and then the channel's latest uploads stand in, so autoplay
+/// still has a next video. (Recommendations use `watch_next`: they want only
+/// YouTube's own related videos.)
+pub fn watch_page(video_id: &str, playlist_id: Option<&str>) -> Result<WatchInfo> {
+    let mut w = watch_next(video_id, playlist_id)?;
+    if w.related.is_empty() && !w.channel.id.is_empty() {
+        if let Ok(uploads) = channel(&w.channel.id, Some(crate::feed::VIDEOS_TAB)) {
+            w.related = uploads
+                .page
+                .items
+                .into_iter()
+                .filter(|item| matches!(item, Item::Video(v) if v.id != video_id))
+                .collect();
+        }
+    }
+    Ok(w)
 }
 
 pub fn watch_next(video_id: &str, playlist_id: Option<&str>) -> Result<WatchInfo> {
@@ -1205,7 +1379,46 @@ pub fn watch_next(video_id: &str, playlist_id: Option<&str>) -> Result<WatchInfo
             }).collect(),
         });
     }
+    if crate::store::settings_snapshot().original_video_titles {
+        if let Ok(title) = original_video_title(video_id) {
+            w.title = title;
+        }
+    }
+    crate::api::json::one_line(&mut w.title);
+    crate::api::json::one_line(&mut w.channel.name);
     Ok(w)
+}
+
+fn original_video_title(video_id: &str) -> Result<String> {
+    let response = call_with_context(
+        "player",
+        json!({ "videoId": video_id }),
+        json!({ "client": { "clientName": "WEB", "clientVersion": WEB_VERSION } }),
+    )?;
+    let details = response.get("videoDetails").ok_or_else(|| anyhow!("Missing video details"))?;
+    anyhow::ensure!(details.get("videoId").and_then(Value::as_str) == Some(video_id), "Unexpected video ID");
+    details.get("title").and_then(Value::as_str).filter(|title| !title.trim().is_empty())
+        .map(str::to_owned).ok_or_else(|| anyhow!("Missing original video title"))
+}
+
+#[cfg(test)]
+mod original_title_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "calls YouTube for the video reported in #120"]
+    fn original_titles_preserve_the_reported_english_title_in_russian() {
+        let id = "hJEmt03Rz1c";
+        crate::store::init();
+        crate::store::update_settings(|s| {
+            s.language = "ru".into();
+            s.region = "US".into();
+            s.original_video_titles = false;
+        });
+        assert_eq!(watch_next(id, None).unwrap().title, "Диета без английского");
+        crate::store::update_settings(|s| s.original_video_titles = true);
+        assert_eq!(watch_next(id, None).unwrap().title, "The No English Diet");
+    }
 }
 
 pub fn related_continue(token: &str) -> Result<Page> {
@@ -1279,10 +1492,81 @@ fn comment_emojis(props: &Value) -> Vec<(String, String)> {
 
 pub fn comments(token: &str) -> Result<CommentPage> {
     let r = call("next", json!({ "continuation": token }))?;
+    Ok(parse_comments(&r))
+}
+
+pub(crate) fn account_comments(token: &str) -> Result<CommentPage> {
+    if let Some(account) = super::web::session_identity() {
+        if let Ok(response) = super::web::web_call_for_session(&account, "next", json!({ "continuation": token })) {
+            let mut page = parse_comments(&response);
+            page.account = Some(account);
+            return Ok(page);
+        }
+    }
+    comments(token)
+}
+
+pub(crate) fn post_comment(account: &std::sync::Arc<()>, params: &str, text: &str) -> Result<()> {
+    let text = text.trim();
+    anyhow::ensure!(!text.is_empty(), "Enter a comment first");
+    let response = super::web::web_call_for_session(
+        account, "comment/create_comment", json!({ "createCommentParams": params, "commentText": text }),
+    )?;
+    anyhow::ensure!(response.get("error").is_none(), "YouTube refused the comment");
+    Ok(())
+}
+
+/// Posts a reply. youtube.com's reply box sends its `createReplyParams` to
+/// `create_comment_reply`; params from an older reply box, which carried
+/// `createCommentParams`, still go to `create_comment`.
+pub(crate) fn post_reply(account: &std::sync::Arc<()>, params: &str, text: &str) -> Result<()> {
+    let text = text.trim();
+    anyhow::ensure!(!text.is_empty(), "Enter a comment first");
+    let response = super::web::web_call_for_session(
+        account, "comment/create_comment_reply", json!({ "createReplyParams": params, "commentText": text }),
+    );
+    match response {
+        Ok(r) if r.get("error").is_none() => Ok(()),
+        _ => post_comment(account, params, text),
+    }
+}
+
+pub(crate) fn react_to_comment(account: &std::sync::Arc<()>, actions: &[String]) -> Result<()> {
+    anyhow::ensure!(!actions.is_empty(), "This comment has no reaction command");
+    let response = super::web::web_call_for_session(account, "comment/perform_comment_action", json!({ "actions": actions }))?;
+    anyhow::ensure!(response.get("error").is_none(), "YouTube refused the reaction");
+    Ok(())
+}
+
+/// What a comment's reply box posts with: the reply button's `createReplyParams` (the
+/// Reply button never showed while only `createCommentParams` was looked for).
+fn reply_params(node: &Value) -> Option<String> {
+    find(node, "createCommentReplyEndpoint")
+        .and_then(|e| e.get("createReplyParams"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| create_comment_params(node))
+}
+
+fn create_comment_params(node: &Value) -> Option<String> {
+    find(node, "createCommentEndpoint")?.get("createCommentParams")?.as_str().filter(|s| !s.is_empty()).map(str::to_owned)
+}
+
+fn reaction_actions(node: Option<&Value>) -> Vec<String> {
+    let Some(endpoint) = node.and_then(|n| find(n, "performCommentActionEndpoint")) else { return Vec::new() };
+    if let Some(actions) = endpoint.get("actions").and_then(Value::as_array) {
+        return actions.iter().filter_map(Value::as_str).map(str::to_owned).collect();
+    }
+    endpoint.get("action").and_then(Value::as_str).map(str::to_owned).into_iter().collect()
+}
+
+fn parse_comments(r: &Value) -> CommentPage {
     let mut page = CommentPage::default();
     // entity payloads
     let mut payloads = std::collections::HashMap::new();
     let mut toolbar_states = std::collections::HashMap::new();
+    let mut toolbar_surfaces = std::collections::HashMap::new();
     let mut surfaces = std::collections::HashMap::new();
     if let Some(muts) = r.pointer("/frameworkUpdates/entityBatchUpdate/mutations").and_then(Value::as_array) {
         for m in muts {
@@ -1291,6 +1575,8 @@ pub fn comments(token: &str) -> Result<CommentPage> {
                 payloads.insert(key, p.clone());
             } else if let Some(p) = m.pointer("/payload/engagementToolbarStateEntityPayload") {
                 toolbar_states.insert(key, p.clone());
+            } else if let Some(p) = m.pointer("/payload/engagementToolbarSurfaceEntityPayload") {
+                toolbar_surfaces.insert(key, p.clone());
             } else if let Some(p) = m.pointer("/payload/commentSurfaceEntityPayload") {
                 surfaces.insert(key, p.clone());
             }
@@ -1311,6 +1597,7 @@ pub fn comments(token: &str) -> Result<CommentPage> {
     for it in &lists {
         if let Some(h) = it.get("commentsHeaderRenderer") {
             page.count_text = opt_text(h.get("countText"));
+            page.create_params = h.get("createRenderer").and_then(create_comment_params);
             if let Some(items) = h
                 .pointer("/sortMenu/sortFilterSubMenuRenderer/subMenuItems")
                 .and_then(Value::as_array)
@@ -1341,12 +1628,22 @@ pub fn comments(token: &str) -> Result<CommentPage> {
                 let author = p.get("author").cloned().unwrap_or(Value::Null);
                 let toolbar = p.get("toolbar").cloned().unwrap_or(Value::Null);
                 let state_key = vm.get("toolbarStateKey").and_then(Value::as_str).unwrap_or_default();
-                let hearted = toolbar_states
-                    .get(state_key)
+                let state = toolbar_states.get(state_key);
+                let hearted = state
                     .and_then(|s| s.get("heartState"))
                     .and_then(Value::as_str)
                     .map(|s| s.contains("HEARTED") && !s.contains("UNHEARTED"))
                     .unwrap_or(false);
+                let liked = state.and_then(|s| s.get("likeState")).and_then(Value::as_str) == Some("TOOLBAR_LIKE_STATE_LIKED");
+                let surface = vm.get("toolbarSurfaceKey").and_then(Value::as_str).and_then(|key| toolbar_surfaces.get(key));
+                let actions = CommentActions {
+                    like: reaction_actions(surface.and_then(|s| s.get("likeCommand"))),
+                    unlike: reaction_actions(surface.and_then(|s| s.get("unlikeCommand"))),
+                    reply: surface.and_then(|s| s.get("replyCommand")).and_then(reply_params),
+                    liked,
+                    unliked_count: s(&toolbar, "/likeCountNotliked").unwrap_or_default().trim().to_string(),
+                    liked_count: s(&toolbar, "/likeCountLiked").unwrap_or_default().trim().to_string(),
+                };
                 let replies_token = thread
                     .and_then(|t| t.pointer("/replies/commentRepliesRenderer/contents"))
                     .and_then(Value::as_array)
@@ -1359,13 +1656,14 @@ pub fn comments(token: &str) -> Result<CommentPage> {
                     author_avatar: s(&author, "/avatarThumbnailUrl"),
                     text: s(&props, "/content/content").unwrap_or_default(),
                     published: s(&props, "/publishedTime").unwrap_or_default(),
-                    likes: s(&toolbar, "/likeCountNotliked").unwrap_or_default().trim().to_string(),
+                    likes: if liked { actions.liked_count.clone() } else { actions.unliked_count.clone() },
                     reply_count: s(&toolbar, "/replyCount").unwrap_or_default(),
                     replies_token,
                     is_creator: author.get("isCreator").and_then(Value::as_bool).unwrap_or(false),
                     is_verified: author.get("isVerified").and_then(Value::as_bool).unwrap_or(false),
                     is_pinned: vm.get("pinnedText").is_some(),
                     hearted,
+                    actions,
                     emojis: comment_emojis(&props),
                     image: vm
                         .get("commentSurfaceKey")
@@ -1384,7 +1682,7 @@ pub fn comments(token: &str) -> Result<CommentPage> {
             page.continuation = continuation_token(c);
         }
     }
-    Ok(page)
+    page
 }
 
 // ───────────────────────── home / explore ─────────────────────────
@@ -1408,6 +1706,53 @@ pub fn explore(channel_id: &str) -> Result<Page> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn comment_controls_use_the_commands_youtube_returns() {
+        let response = json!({
+            "onResponseReceivedEndpoints": [{
+                "reloadContinuationItemsCommand": { "continuationItems": [
+                    { "commentsHeaderRenderer": { "createRenderer": { "commentSimpleboxRenderer": {
+                        "submitButton": { "buttonRenderer": { "serviceEndpoint": {
+                            "createCommentEndpoint": { "createCommentParams": "new-comment" }
+                        } } }
+                    } } } },
+                    { "commentViewModel": { "commentKey": "comment", "toolbarStateKey": "state", "toolbarSurfaceKey": "actions" } }
+                ] }
+            }],
+            "frameworkUpdates": { "entityBatchUpdate": { "mutations": [
+                { "entityKey": "comment", "payload": { "commentEntityPayload": {
+                    "properties": { "commentId": "id", "content": { "content": "hello" } },
+                    "toolbar": { "likeCountNotliked": "1", "likeCountLiked": "2" }
+                } } },
+                { "entityKey": "state", "payload": { "engagementToolbarStateEntityPayload": { "likeState": "TOOLBAR_LIKE_STATE_LIKED" } } },
+                { "entityKey": "actions", "payload": { "engagementToolbarSurfaceEntityPayload": {
+                    "likeCommand": { "performCommentActionEndpoint": { "action": "like" } },
+                    "unlikeCommand": { "performCommentActionEndpoint": { "actions": ["unlike"] } },
+                    "replyCommand": { "openPopupAction": { "popup": { "commentReplyDialogRenderer": {
+                        "replyButton": { "buttonRenderer": { "serviceEndpoint": {
+                            "createCommentEndpoint": { "createCommentParams": "reply" }
+                        } } }
+                    } } } }
+                } } }
+            ] } }
+        });
+        let page = parse_comments(&response);
+        assert_eq!(page.create_params.as_deref(), Some("new-comment"));
+        let comment = &page.comments[0];
+        assert_eq!(comment.id, "id");
+        assert_eq!(comment.likes, "2");
+        assert!(comment.actions.liked);
+        assert_eq!(comment.actions.like, ["like"]);
+        assert_eq!(comment.actions.unlike, ["unlike"]);
+        assert_eq!(comment.actions.reply.as_deref(), Some("reply"));
+        assert!(page.account.is_none());
+        // youtube.com's reply dialog: its button creates a reply, not a comment
+        let dialog = json!({ "innertubeCommand": { "createCommentReplyDialogEndpoint": { "dialog": { "commentReplyDialogRenderer": {
+            "replyButton": { "buttonRenderer": { "serviceEndpoint": { "createCommentReplyEndpoint": { "createReplyParams": "reply-params" } } } }
+        } } } } });
+        assert_eq!(reply_params(&dialog).as_deref(), Some("reply-params"));
+    }
 
     fn lockup(id: &str, title: &str) -> Value {
         json!({ "lockupViewModel": {
@@ -1444,6 +1789,25 @@ mod tests {
         assert_eq!(f.encode().unwrap(), "EgIQAQ==");
         let f = SearchFilter { sort: 2, ..Default::default() };
         assert_eq!(f.encode().unwrap(), "CAI=");
+    }
+
+    #[test]
+    fn search_continuation_reads_appended_results_and_next_token() {
+        let response = json!({ "onResponseReceivedCommands": [
+            { "unrelatedCommand": { "videoRenderer": { "videoId": "ignored" } } },
+            { "appendContinuationItemsAction": { "continuationItems": [
+                { "itemSectionRenderer": { "contents": [
+                    { "videoRenderer": { "videoId": "page-two", "title": { "simpleText": "Second page" } } }
+                ] } },
+                { "continuationItemRenderer": { "continuationEndpoint": {
+                    "continuationCommand": { "token": "page-three" }
+                } } }
+            ] } }
+        ] });
+        let page = search_continuation_page(&response);
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].as_video().unwrap().id, "page-two");
+        assert_eq!(page.continuation.as_deref(), Some("page-three"));
     }
 
     #[test]
@@ -1493,14 +1857,56 @@ mod tests {
     }
 
     #[test]
+    fn members_only_badge_in_any_language() {
+        // web lockup (channel Videos tab / playlists), label in the account's language
+        let lockup = json!({ "lockupViewModel": {
+            "contentId": "abc", "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+            "metadata": { "lockupMetadataViewModel": { "title": { "content": "T" },
+                "metadata": { "contentMetadataViewModel": { "metadataRows": [
+                    { "badges": [{ "badgeViewModel": { "badgeText": "Endast medlemmar", "badgeStyle": "BADGE_MEMBERS_ONLY", "iconName": "SPONSORSHIP_STAR" } }] }
+                ] } } } } } });
+        // TV tile (signed-in feeds, playlists)
+        let tile = json!({ "tileRenderer": {
+            "contentId": "def", "contentType": "TILE_CONTENT_TYPE_VIDEO",
+            "metadata": { "tileMetadataRenderer": { "title": { "simpleText": "T" }, "lines": [
+                { "lineRenderer": { "items": [{ "lineItemRenderer": { "badge": { "metadataBadgeRenderer": {
+                    "style": "BADGE_STYLE_TYPE_MEMBERS_ONLY", "label": "Endast medlemmar", "icon": { "iconType": "SPONSORSHIP_STAR" } } } } }] } }
+            ] } } } });
+        let plain = json!({ "videoRenderer": { "videoId": "ghi", "title": { "simpleText": "T" } } });
+        let items = collect_items(&json!({ "contents": [lockup, tile, plain] })).items;
+        let flags: Vec<_> = items.iter().filter_map(|i| i.as_video()).map(|v| (v.id.as_str(), v.is_members_only)).collect();
+        assert_eq!(flags, [("abc", true), ("def", true), ("ghi", false)]);
+    }
+
+    #[test]
     #[ignore]
     fn live_search() {
-        let p = search("rust programming", &SearchFilter::default()).unwrap();
-        assert!(p.items.len() > 5, "{:?}", p.items.len());
-        let v = p.items.iter().filter_map(|i| i.as_video()).next().unwrap();
-        println!("{v:#?}");
-        assert!(!v.title.is_empty());
-        assert!(p.continuation.is_some());
+        let mut page = search("rust programming", &SearchFilter::default()).unwrap();
+        let mut seen = std::collections::HashSet::new();
+        for number in 1..=3 {
+            let before = seen.len();
+            for video in page.items.iter().filter_map(Item::as_video).filter(|v| !v.is_short) {
+                assert!(!video.title.is_empty());
+                seen.insert(video.id.clone());
+            }
+            let added = seen.len() - before;
+            println!("Page {number}: {added} new videos");
+            assert!(added > 5);
+            if number < 3 {
+                page = search_continue(page.continuation.as_deref().unwrap()).unwrap();
+            }
+        }
+    }
+
+    /// A past live stream YouTube sends no "Up next" for (#350): the channel's
+    /// uploads stand in.
+    #[test]
+    #[ignore]
+    fn live_watch_without_related() {
+        let w = watch_page("1dMuR5g0rlI", None).unwrap();
+        println!("{} related", w.related.len());
+        assert!(!w.related.is_empty());
+        assert!(w.related.iter().all(|i| !matches!(i, Item::Video(v) if v.id == "1dMuR5g0rlI")));
     }
 
     #[test]
@@ -1729,6 +2135,58 @@ mod tile_tests {
 
 #[cfg(test)]
 mod long_playlist_tests {
+    use super::*;
+
+    fn video(id: &str) -> VideoItem {
+        VideoItem { id: id.to_string(), ..Default::default() }
+    }
+
+    #[test]
+    fn pager_drains_pages_and_deduplicates_videos() {
+        let mut pager = PlaylistPager::new(Some("p2".into()), 10);
+        let mut vids = vec![video("v1"), video("v2")];
+        let pages: std::collections::HashMap<&str, (Vec<VideoItem>, Option<&str>)> = [
+            ("p2", (vec![video("v2"), video("v3")], Some("p3"))),
+            ("p3", (vec![video("v4")], None)),
+        ]
+        .into_iter()
+        .collect();
+        while let Some(tok) = pager.take_next() {
+            let (batch, next) = pages.get(tok.as_str()).cloned().unwrap();
+            append_unique_videos(&mut vids, batch);
+            pager.advance(next.map(str::to_string));
+        }
+        let ids: Vec<&str> = vids.iter().map(|v| v.id.as_str()).collect();
+        assert_eq!(ids, vec!["v1", "v2", "v3", "v4"]);
+        assert_eq!(pager.next_token(), None);
+    }
+
+    #[test]
+    fn pager_stops_on_duplicate_or_cyclic_tokens_and_empty_tokens() {
+        let mut pager = PlaylistPager::new(Some("t1".into()), 10);
+        assert_eq!(pager.take_next().as_deref(), Some("t1"));
+        pager.advance(Some("t2".into()));
+        assert_eq!(pager.take_next().as_deref(), Some("t2"));
+        // cycle back to t1 must terminate immediately
+        pager.advance(Some("t1".into()));
+        assert_eq!(pager.next_token(), None);
+        assert_eq!(pager.take_next(), None);
+
+        let mut empty = PlaylistPager::new(Some(String::new()), 10);
+        assert_eq!(empty.take_next(), None);
+    }
+
+    #[test]
+    fn pager_respects_max_pages_cap() {
+        let mut pager = PlaylistPager::new(Some("p1".into()), 2);
+        assert_eq!(pager.take_next().as_deref(), Some("p1"));
+        pager.advance(Some("p2".into()));
+        assert_eq!(pager.take_next().as_deref(), Some("p2"));
+        pager.advance(Some("p3".into()));
+        assert_eq!(pager.next_token(), None);
+        assert_eq!(pager.take_next(), None);
+    }
+
     #[test]
     #[ignore = "network"]
     fn long_playlists_load_and_watch_next_sends_a_window() {
@@ -1815,3 +2273,4 @@ mod channel_tab_tests {
         }
     }
 }
+

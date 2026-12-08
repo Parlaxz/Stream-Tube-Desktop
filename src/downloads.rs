@@ -46,6 +46,7 @@ pub const TRANSCRIPTS: &[(&str, &str)] = &[("txt", "Transcript (.txt)"), ("srt",
 
 pub const FORMATS: &[(&str, &str)] = &[
     ("1080", "1080p (recommended)"),
+    ("mp4", "MP4 (H.264 + AAC, 1080p)"),
     ("best", "Best available (up to 4K, large files)"),
     ("720", "Up to 720p"),
     ("480", "Up to 480p"),
@@ -272,8 +273,39 @@ fn sanitize(s: &str) -> String {
         .collect()
 }
 
+/// The user's file name template filled in for a video, or None for the default name.
+fn custom_name(video: &crate::api::types::VideoItem, template: &str) -> Option<String> {
+    if template.trim().is_empty() {
+        return None;
+    }
+    let name = template
+        .replace("{title}", &video.title)
+        .replace("{channel}", &video.channel_name)
+        .replace("{id}", &video.id);
+    let name = sanitize(&name).trim_end_matches('.').trim().to_string();
+    (!name.is_empty()).then_some(name)
+}
+
+/// yt-dlp's format selector for a download format.
+fn ytdlp_format(format: &str) -> String {
+    match format {
+        "audio" => "bestaudio[ext=m4a]/bestaudio".to_string(),
+        // one file with video and audio (no FFmpeg needed)
+        "single" => "b".to_string(),
+        // H.264 + AAC in an MP4 file, which TVs and older players can open (#301).
+        // Both fallbacks keep the promise: the first prefers the right codecs in
+        // an MP4 container, the second takes a muxed MP4 instead of VP9/AV1.
+        "mp4" => "bv*[height<=1080][vcodec^=avc1][ext=mp4]+ba[acodec^=mp4a][ext=m4a]/b[height<=1080][ext=mp4]".to_string(),
+        "best" => "bv*+ba/b".to_string(),
+        h => format!("bv*[height<={h}]+ba/b[height<={h}]/b"),
+    }
+}
+
 fn run_job(job: &Job, track: Option<&CaptionTrack>, cancel: &AtomicBool, progress: &dyn Fn(f32, &str)) -> anyhow::Result<String> {
     let s = store::settings_snapshot();
+    // yt-dlp reads % in the output name as a template
+    let custom = custom_name(&job.video, &s.download_name);
+    let ytdlp_name = custom.as_ref().map(|n| n.replace('%', "%%"));
     let dir = std::path::PathBuf::from(if s.download_dir.is_empty() { ".".into() } else { s.download_dir.clone() });
     std::fs::create_dir_all(&dir)?;
     if TRANSCRIPTS.iter().any(|(format, _)| *format == job.format) {
@@ -281,37 +313,56 @@ fn run_job(job: &Job, track: Option<&CaptionTrack>, cancel: &AtomicBool, progres
     }
     let url = format!("https://www.youtube.com/watch?v={}", job.video.id);
     if let Some(bin) = streams::ytdlp_path() {
-        let fmt = match job.format.as_str() {
-            "audio" => "bestaudio[ext=m4a]/bestaudio".to_string(),
-            // one file with video and audio (no FFmpeg needed)
-            "single" => "b".to_string(),
-            "best" => "bv*+ba/b".to_string(),
-            h => format!("bv*[height<={h}]+ba/b[height<={h}]/b"),
+        let fmt = ytdlp_format(&job.format);
+        let res = ytdlp_download(&bin, &dir, &url, &fmt, job, &s, ytdlp_name.as_deref(), None, cancel, progress);
+        return match res {
+            // YouTube wants a signed-in viewer: retry with the browser sign-in's
+            // cookies, the way playback does (#260)
+            Err(e) if (streams::needs_sign_in(&e.to_string()) || e.to_string().contains("bot check")) && !cancel.load(Ordering::SeqCst) => match crate::api::web::write_cookies_file() {
+                Some(cookies) => {
+                    progress(0.0, translate("Retrying…"));
+                    let res = ytdlp_download(&bin, &dir, &url, &fmt, job, &s, ytdlp_name.as_deref(), Some(&cookies), cancel, progress);
+                    let _ = std::fs::remove_file(&cookies);
+                    res
+                }
+                None => Err(e),
+            },
+            other => other,
         };
-        let res = match ytdlp_run(&bin, &dir, &url, &fmt, &s, &[], None, cancel, progress) {
+    }
+    native_download(job, &dir, custom.as_deref(), cancel, progress)
+}
+
+/// One download through yt-dlp, with the fallbacks for refused stream URLs and
+/// videos made for kids.
+#[allow(clippy::too_many_arguments)]
+fn ytdlp_download(bin: &str, dir: &std::path::Path, url: &str, fmt: &str, job: &Job, s: &store::Settings, ytdlp_name: Option<&str>, cookies: Option<&std::path::Path>, cancel: &AtomicBool, progress: &dyn Fn(f32, &str)) -> anyhow::Result<String> {
+        // The MP4 option promises a plain MP4 even when yt-dlp has to merge.
+        let merge_mp4 = job.format == "mp4";
+        let res = match ytdlp_run(bin, dir, url, fmt, s, &[], merge_mp4, ytdlp_name, cookies, cancel, progress) {
             Err(e) if e.to_string().contains("403") && !cancel.load(Ordering::SeqCst) => {
                 // a stream URL was refused: retry preferring the HLS formats, which don't need a PO token
                 progress(0.0, translate("Retrying…"));
                 let hls = format!("{}/{}", fmt.replace("bv*", "bv*[protocol^=m3u8]"), fmt);
-                ytdlp_run(&bin, &dir, &url, &hls, &s, &[], None, cancel, progress)
+                ytdlp_run(bin, dir, url, &hls, s, &[], merge_mp4, ytdlp_name, cookies, cancel, progress)
             }
             other => other,
         };
-        return match res {
+        match res {
             Err(e) if retry_with_ios(&e.to_string()) && !cancel.load(Ordering::SeqCst) => {
                 // videos made for kids are refused to yt-dlp's default clients;
                 // the iOS client still serves them (its HLS formats need no PO token)
                 progress(0.0, translate("Retrying…"));
-                match ytdlp_run(&bin, &dir, &url, &fmt, &s, &["--extractor-args", YTDLP_IOS], None, cancel, progress) {
+                match ytdlp_run(bin, dir, url, fmt, s, &["--extractor-args", YTDLP_IOS], merge_mp4, ytdlp_name, cookies, cancel, progress) {
                     Err(e2) if e2.to_string() == "cancelled" => Err(e2),
                     Err(_) if !cancel.load(Ordering::SeqCst) => {
                         // yt-dlp found no formats either: download the HLS manifest the
                         // app itself plays these videos from
                         match streams::ios_hls_manifest(&job.video.id) {
                             Ok(manifest) => {
-                                let fmt = if job.format == "single" { "bv*+ba/b".to_string() } else { fmt.clone() };
-                                let name = format!("{} [{}]", sanitize(&job.video.title).trim_end_matches('.').replace('%', "%%"), job.video.id);
-                                ytdlp_run(&bin, &dir, &manifest, &fmt, &s, &[], Some(&name), cancel, progress)
+                                let fmt = if job.format == "single" { "bv*+ba/b".to_string() } else { fmt.to_string() };
+                                let name = ytdlp_name.map(str::to_string).unwrap_or_else(|| format!("{} [{}]", sanitize(&job.video.title).trim_end_matches('.').replace('%', "%%"), job.video.id));
+                                ytdlp_run(bin, dir, &manifest, &fmt, s, &[], merge_mp4, Some(&name), cookies, cancel, progress)
                                     .map_err(|e3| if e3.to_string() == "cancelled" { e3 } else { e })
                             }
                             Err(_) => Err(e),
@@ -321,14 +372,13 @@ fn run_job(job: &Job, track: Option<&CaptionTrack>, cancel: &AtomicBool, progres
                 }
             }
             other => other,
-        };
-    }
-    native_download(job, &dir, cancel, progress)
+        }
 }
 
 /// yt-dlp extractor arguments for the iOS client, including the formats yt-dlp
 /// would otherwise hold back for lack of a PO token.
-pub const YTDLP_IOS: &str = "youtube:player_client=ios;formats=missing_pot";
+// the Android client is the one still served videos made for kids (360p), see streams::android
+pub const YTDLP_IOS: &str = "youtube:player_client=ios,android;formats=missing_pot";
 
 /// Whether a failed yt-dlp run is worth retrying through the iOS client.
 pub fn retry_with_ios(err: &str) -> bool {
@@ -339,7 +389,7 @@ pub fn retry_with_ios(err: &str) -> bool {
 /// `name`: the file name without extension, when the URL isn't a YouTube page
 /// (yt-dlp would otherwise name the file after the manifest).
 #[allow(clippy::too_many_arguments)]
-fn ytdlp_run(bin: &str, dir: &std::path::Path, url: &str, fmt: &str, s: &store::Settings, extra: &[&str], name: Option<&str>, cancel: &AtomicBool, progress: &dyn Fn(f32, &str)) -> anyhow::Result<String> {
+fn ytdlp_run(bin: &str, dir: &std::path::Path, url: &str, fmt: &str, s: &store::Settings, extra: &[&str], merge_mp4: bool, name: Option<&str>, cookies: Option<&std::path::Path>, cancel: &AtomicBool, progress: &dyn Fn(f32, &str)) -> anyhow::Result<String> {
     {
         let mut cmd = Command::new(bin);
         cmd.args(extra);
@@ -352,9 +402,9 @@ fn ytdlp_run(bin: &str, dir: &std::path::Path, url: &str, fmt: &str, s: &store::
         if let Some(ff) = ffmpeg_path().filter(|f| f != "ffmpeg") {
             cmd.arg("--ffmpeg-location").arg(ff);
         }
-        if s.ipv4_only {
-            // YouTube's bot check is triggered far more often on IPv6
-            cmd.arg("--force-ipv4");
+        // "Use IPv4 only", or the other family after a bot check passed by switching
+        if let Some(flag) = crate::api::http::ytdlp_family_arg() {
+            cmd.arg(flag);
         }
         // --print makes yt-dlp quiet, so progress is asked for explicitly in a fixed format.
         // Fragments and chunks download in parallel, which is much faster than one stream.
@@ -379,9 +429,9 @@ fn ytdlp_run(bin: &str, dir: &std::path::Path, url: &str, fmt: &str, s: &store::
         // drain stderr on its own thread so a chatty yt-dlp can't block on a full pipe
         let stderr = child.stderr.take().unwrap();
         let err_reader = std::thread::spawn(move || {
-            let mut s = String::new();
-            let _ = std::io::Read::read_to_string(&mut BufReader::new(stderr), &mut s);
-            s
+            let mut b = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut BufReader::new(stderr), &mut b);
+            String::from_utf8_lossy(&b).into_owned()
         });
         let mut final_path = String::new();
         // video and audio arrive one after the other: weight them 90 / 10
@@ -422,7 +472,7 @@ fn ytdlp_run(bin: &str, dir: &std::path::Path, url: &str, fmt: &str, s: &store::
 }
 
 /// Without yt-dlp: progressive (muxed) stream or audio-only stream.
-fn native_download(job: &Job, dir: &std::path::Path, cancel: &AtomicBool, progress: &dyn Fn(f32, &str)) -> anyhow::Result<String> {
+fn native_download(job: &Job, dir: &std::path::Path, name: Option<&str>, cancel: &AtomicBool, progress: &dyn Fn(f32, &str)) -> anyhow::Result<String> {
     let info = streams::get_streams(&job.video.id)?;
     let (fmt, ext) = if job.format == "audio" {
         let a = info.audio.iter().find(|a| a.mime.contains("mp4")).or(info.audio.first()).ok_or_else(|| anyhow::anyhow!("no audio stream"))?;
@@ -431,7 +481,8 @@ fn native_download(job: &Job, dir: &std::path::Path, cancel: &AtomicBool, progre
         let m = info.muxed.iter().max_by_key(|m| m.height).ok_or_else(|| anyhow::anyhow!("no combined stream (install yt-dlp for high quality downloads)"))?;
         (m.clone(), "mp4")
     };
-    let path = dir.join(format!("{} [{}].{ext}", sanitize(&info.title), job.video.id));
+    let stem = name.map(str::to_string).unwrap_or_else(|| format!("{} [{}]", sanitize(&info.title), job.video.id));
+    let path = dir.join(format!("{stem}.{ext}"));
     let mut f = std::fs::File::create(&path)?;
     crate::api::http::download_to(&fmt.url, &mut f, |done, total| {
         let p = total.map(|t| done as f32 / t as f32).unwrap_or(0.0);
@@ -1068,16 +1119,51 @@ mod kids_download_tests {
         let cancel = AtomicBool::new(false);
         let url = "https://www.youtube.com/watch?v=e_04ZrNroTo";
         let fmt = "bv*[height<=360]+ba/b[height<=360]/b";
-        // yt-dlp alone fails, with an error that leads to the retries
-        if let Err(e) = super::ytdlp_run(&bin, &dir, url, fmt, &s, &["--extractor-args", super::YTDLP_IOS], None, &cancel, &|_, _| {}) {
-            println!("yt-dlp iOS: {e}");
-        }
-        let manifest = crate::api::streams::ios_hls_manifest("e_04ZrNroTo").unwrap();
-        let name = format!("{} [e_04ZrNroTo]", super::sanitize("Kids: test / video?").replace('%', "%%"));
-        let path = super::ytdlp_run(&bin, &dir, &manifest, fmt, &s, &[], Some(&name), &cancel, &|p, d| println!("{p:.2} {d}")).unwrap();
+        // the retry clients (iOS, and Android, the one still served these since late 2026)
+        let path = match super::ytdlp_run(&bin, &dir, url, fmt, &s, &["--extractor-args", super::YTDLP_IOS], false, None, None, &cancel, &|p, d| println!("{p:.2} {d}")) {
+            Ok(path) => path,
+            Err(e) => {
+                println!("yt-dlp iOS/Android: {e}");
+                let manifest = crate::api::streams::ios_hls_manifest("e_04ZrNroTo").unwrap();
+                let name = format!("{} [e_04ZrNroTo]", super::sanitize("Kids: test / video?").replace('%', "%%"));
+                super::ytdlp_run(&bin, &dir, &manifest, fmt, &s, &[], false, Some(&name), None, &cancel, &|p, d| println!("{p:.2} {d}")).unwrap()
+            }
+        };
         println!("{path}");
         assert!(path.contains("e_04ZrNroTo"));
         assert!(std::fs::metadata(&path).unwrap().len() > 1_000_000);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod format_tests {
+    #[test]
+    fn the_mp4_choice_prefers_h264_and_aac() {
+        let f = super::ytdlp_format("mp4");
+        assert!(f.starts_with("bv*[height<=1080][vcodec^=avc1][ext=mp4]+ba[acodec^=mp4a][ext=m4a]"));
+        // the muxed fallback is an MP4 too, so the option never returns WebM
+        assert!(f.ends_with("/b[height<=1080][ext=mp4]"), "{f}");
+    }
+
+    #[test]
+    fn the_quality_choices_keep_their_selectors() {
+        assert_eq!(super::ytdlp_format("best"), "bv*+ba/b");
+        assert_eq!(super::ytdlp_format("720"), "bv*[height<=720]+ba/b[height<=720]/b");
+        assert_eq!(super::ytdlp_format("audio"), "bestaudio[ext=m4a]/bestaudio");
+    }
+}
+
+#[cfg(test)]
+mod name_tests {
+    use crate::api::types::VideoItem;
+
+    #[test]
+    fn fills_in_the_file_name_template() {
+        let v = VideoItem { id: "e_04ZrNroTo".into(), title: "A/B: test?".into(), channel_name: "Chan".into(), ..Default::default() };
+        assert_eq!(super::custom_name(&v, ""), None);
+        assert_eq!(super::custom_name(&v, "  "), None);
+        assert_eq!(super::custom_name(&v, "{channel} - {title} ({id})").as_deref(), Some("Chan - A_B_ test_ (e_04ZrNroTo)"));
+        assert_eq!(super::custom_name(&v, "{title}...").as_deref(), Some("A_B_ test_"));
     }
 }

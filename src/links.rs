@@ -101,7 +101,7 @@ pub fn register_scheme() {
 }
 
 /// Whether a process with this id is running.
-fn process_alive(pid: u32) -> bool {
+pub(crate) fn process_alive(pid: u32) -> bool {
     #[cfg(windows)]
     {
         const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
@@ -160,6 +160,11 @@ pub fn listen() -> Option<futures::channel::mpsc::UnboundedReceiver<String>> {
     Some(rx)
 }
 
+fn parse_request<'a>(line: &'a str, token: &str) -> Option<&'a str> {
+    let payload = line.trim_end_matches(['\r', '\n']).strip_prefix("STREAMTUBE ")?;
+    check_token(payload, token)
+}
+
 /// A random secret for the loopback link port.
 fn new_token() -> String {
     use rand::Rng;
@@ -186,6 +191,13 @@ mod tests {
         assert_eq!(super::check_token("https://youtu.be/abc", &token), None);
         assert_eq!(super::check_token(&format!("{} https://youtu.be/abc", "0".repeat(64)), &token), None);
         assert_ne!(super::new_token(), token);
+    }
+
+    #[test]
+    fn launch_without_a_url_is_forwarded_to_the_running_instance() {
+        let token = super::new_token();
+        assert_eq!(super::parse_request(&format!("STREAMTUBE {token} \n"), &token), Some(""));
+        assert_eq!(super::parse_request(&format!("STREAMTUBE {token}\n"), &token), None);
     }
 
     #[test]

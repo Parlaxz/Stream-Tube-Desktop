@@ -22,6 +22,9 @@ pub struct VideoItem {
     /// Set when the card stands for a show (podcast, series): the playlist of its
     /// episodes, which is what opening the card should show.
     pub playlist_id: Option<String>,
+    /// Only channel members can watch it (youtube.com's green "Members only" label).
+    #[serde(default)]
+    pub is_members_only: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -133,6 +136,17 @@ pub struct Comment {
     pub emojis: Vec<(String, String)>,
     /// GIF or sticker posted with the comment: (URL, width / height)
     pub image: Option<(String, f32)>,
+    pub(crate) actions: CommentActions,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CommentActions {
+    pub like: Vec<String>,
+    pub unlike: Vec<String>,
+    pub reply: Option<String>,
+    pub liked: bool,
+    pub unliked_count: String,
+    pub liked_count: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -142,6 +156,8 @@ pub struct CommentPage {
     pub count_text: Option<String>,
     pub sort_top_token: Option<String>,
     pub sort_new_token: Option<String>,
+    pub(crate) create_params: Option<String>,
+    pub(crate) account: Option<std::sync::Arc<()>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -160,6 +176,16 @@ pub struct ChannelPage {
     pub banner: Option<String>,
     pub tabs: Vec<ChannelTab>,
     pub page: Page,
+    /// the tab's sort chips (Latest, Popular, Oldest), each with the
+    /// continuation that loads the tab sorted that way
+    pub sort_chips: Vec<SortChip>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SortChip {
+    pub title: String,
+    pub token: String,
+    pub selected: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -229,6 +255,27 @@ impl Storyboard {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EndScreenTarget {
+    Video { id: String, playlist_id: Option<String> },
+    Playlist { id: String, video_id: Option<String> },
+    Channel { id: String },
+}
+
+#[derive(Clone, Debug)]
+pub struct EndScreenElement {
+    pub style: String,
+    pub title: String,
+    pub image: Option<String>,
+    pub left: f32,
+    pub top: f32,
+    pub width: f32,
+    pub aspect_ratio: f32,
+    pub start_secs: f64,
+    pub end_secs: f64,
+    pub target: Option<EndScreenTarget>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct StreamInfo {
     pub id: String,
@@ -249,10 +296,14 @@ pub struct StreamInfo {
     /// Default caption track index for the original audio track, if reported by YouTube.
     pub default_caption_index: Option<usize>,
     pub storyboard: Option<Storyboard>,
+    /// YouTube's static loudness offset in dB: positive when the track is louder
+    /// than the playback reference and should be turned down.
+    pub loudness_db: Option<f64>,
     pub source: &'static str,
     /// Play `hls_url` (through the proxy); `video` then only lists the HLS
     /// variants so the quality menu has something to offer.
     pub hls_only: bool,
+    pub endscreen: Vec<EndScreenElement>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

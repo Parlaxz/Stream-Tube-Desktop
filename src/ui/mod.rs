@@ -79,6 +79,11 @@ impl Pal {
     }
 }
 
+/// Thumbnail corner radius relative to the 12px default, from Settings.
+pub(crate) fn thumbnail_corner_scale() -> f32 {
+    crate::store::settings_snapshot().thumb_radius / 12.0
+}
+
 pub fn pal(cx: &App) -> Pal {
     *cx.global::<Pal>()
 }
