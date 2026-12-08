@@ -80,11 +80,11 @@ pub fn published_age(ts: i64) -> String {
     crate::api::json::relative_from_ts(ts)
 }
 
-/// Uploaded within the last week (for the "New" badge).
+/// Uploaded within the last two weeks (for the "New" badge).
 pub fn is_new(v: &VideoItem) -> bool {
     v.published_ts.is_some_and(|ts| {
         let now = chrono::Utc::now().timestamp();
-        ts <= now && now - ts < 7 * 86400
+        ts <= now && now - ts < 14 * 86400
     })
 }
 

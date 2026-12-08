@@ -1214,7 +1214,8 @@ pub fn watch_next(video_id: &str, playlist_id: Option<&str>) -> Result<WatchInfo
             .pointer("/viewCount/videoViewCountRenderer/viewCount")
             .map(text)
             .unwrap_or_default();
-        w.date_text = opt_text(p.get("dateText")).unwrap_or_default();
+        // Shorts report an absolute date in dateText; cards show the relative form.
+        w.date_text = opt_text(p.get("relativeDateText")).or_else(|| opt_text(p.get("dateText"))).unwrap_or_default();
         w.is_live = p
             .pointer("/viewCount/videoViewCountRenderer/isLive")
             .and_then(Value::as_bool)
