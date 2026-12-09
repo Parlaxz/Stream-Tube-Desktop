@@ -25,6 +25,8 @@ impl RoomPage {
         // room tab is the active tab, and `player` already points at its player.
         let pl = player(cx);
         let sub = cx.observe(&pl, |_, _, cx| cx.notify());
+        let save_history = room::snapshot(cx).cfg.save_history;
+        pl.update(cx, |p, _| p.save_history = save_history);
         Self { link, queue_open: true, settings_open: false, _player_sub: sub }
     }
 
@@ -272,6 +274,28 @@ impl RoomPage {
                 c = c.child(row);
             }
         }
+        let save_history = snap.cfg.save_history;
+        c = c.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().text_sm().text_color(p.text).child("Save to watch history"))
+                        .child(div().text_xs().text_color(p.text2).child("Keep room videos in your history and resume positions.")),
+                )
+                .child(button("room-save-history", if save_history { "On" } else { "Off" }, p, save_history).on_click(cx.listener(
+                    move |_, _, _, cx| {
+                        room::set_save_history(!save_history, cx);
+                        cx.notify();
+                    },
+                ))),
+        );
         c.child(
             div()
                 .flex()

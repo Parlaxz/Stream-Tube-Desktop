@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.0.1
+
+### Tabs
+
+- A play button beside Home jumps to the currently playing video (accent border while it plays, dim when nothing is loaded).
+- Home, the play button and group pills stay pinned to the left edge while the tab rail scrolls.
+
+### Top bar
+
+- Refresh is always visible; only the decorative logo folds away on narrow windows.
+
+### Rooms
+
+- Videos played in a room can be kept out of watch history and resume positions. The option is per device and on by default, so existing setups keep their current behavior.
+
 ## 1.0.0
 
 ### Upstream

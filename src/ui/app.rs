@@ -891,6 +891,60 @@ fn tab_channel(route: &Route, video: Option<&VideoItem>, saved: Option<&TabChann
     video.filter(|v| &v.id == id).map(TabChannel::from).or_else(|| saved.filter(|c| &c.video_id == id).cloned())
 }
 
+/// Which tab's video the Now Playing button jumps to. Rows are
+/// `(tab index, has video, paused)` in tab order. An unpaused video wins
+/// (the active tab wins ties); otherwise any loaded video, active tab first.
+fn pick_playing(cands: &[(usize, bool, bool)], active: usize) -> Option<usize> {
+    for unpaused_only in [true, false] {
+        let ok = |c: &&(usize, bool, bool)| c.1 && (!unpaused_only || !c.2);
+        if let Some(c) = cands.iter().find(|c| ok(c) && c.0 == active) {
+            return Some(c.0);
+        }
+        if let Some(c) = cands.iter().find(|c| ok(c)) {
+            return Some(c.0);
+        }
+    }
+    None
+}
+
+/// The group whose strip covers the tab rail's left edge — its pill has
+/// scrolled off but its tabs have not, so the pill sticks until the strip
+/// ends. `bounds` are the rail children's `(left, right)` in unscrolled
+/// coordinates; `groups[i]` is the group of child `i` (None for plain tabs).
+fn pick_sticky_group(bounds: &[(f32, f32)], groups: &[Option<u64>], visible_left: f32) -> Option<u64> {
+    bounds.iter().zip(groups).find_map(|((l, r), g)| {
+        let gid = (*g)?;
+        (*l < visible_left && visible_left < *r).then_some(gid)
+    })
+}
+
+#[cfg(test)]
+mod tab_rail_tests {
+    use super::{pick_playing, pick_sticky_group};
+
+    #[test]
+    fn playing_prefers_unpaused_then_active() {
+        // (tab, has video, paused)
+        assert_eq!(pick_playing(&[(0, false, true), (2, true, true)], 0), Some(2));
+        assert_eq!(pick_playing(&[(1, true, true), (3, true, false)], 1), Some(3));
+        assert_eq!(pick_playing(&[(1, true, false), (3, true, false)], 3), Some(3));
+        assert_eq!(pick_playing(&[(1, true, false)], 0), Some(1));
+        assert_eq!(pick_playing(&[(1, false, false)], 1), None);
+        assert_eq!(pick_playing(&[], 0), None);
+    }
+
+    #[test]
+    fn sticky_group_is_the_strip_under_the_left_edge() {
+        let bounds = [(0., 30.), (34., 64.), (68., 500.), (504., 900.)];
+        let groups = [None, None, Some(7), Some(9)];
+        assert_eq!(pick_sticky_group(&bounds, &groups, 10.), None); // first tabs still showing
+        assert_eq!(pick_sticky_group(&bounds, &groups, 100.), Some(7));
+        assert_eq!(pick_sticky_group(&bounds, &groups, 600.), Some(9));
+        assert_eq!(pick_sticky_group(&bounds, &groups, 950.), None); // past the last strip
+        assert_eq!(pick_sticky_group(&bounds, &groups, 502.), None); // gap between strips
+    }
+}
+
 /// Drag payload for reordering tabs in the rail and the tab grid.
 struct TabDrag {
     id: u64,
@@ -1036,6 +1090,9 @@ pub struct AppView {
     right_down: bool,
     /// the tab overview grid is open
     tab_grid_open: bool,
+    /// scroll state of the tab rail, so Home / Now Playing / the current
+    /// group can stay stuck to its left edge while it scrolls
+    tab_scroll: ScrollHandle,
     /// use sqrt-based column count instead of the default 6
     tab_grid_dynamic: bool,
     closing_grid_tabs: Vec<u64>,
@@ -1370,6 +1427,7 @@ impl AppView {
             left_down: false,
             right_down: false,
             tab_grid_open: false,
+            tab_scroll: ScrollHandle::new(),
             tab_grid_dynamic: store::kv_get("tab_grid_dynamic").as_deref() == Some("1"),
             closing_grid_tabs: Vec::new(),
             _subs: subs,
@@ -2179,6 +2237,135 @@ impl AppView {
         }
     }
 
+    /// The video the Now Playing button jumps to: tab, its video, paused?
+    fn playing_target(&self, cx: &App) -> Option<(usize, VideoItem, bool)> {
+        let cands: Vec<(usize, bool, bool)> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(i, tab)| {
+                let p = tab.player.read(cx);
+                (i, p.video.is_some(), p.paused)
+            })
+            .collect();
+        let i = pick_playing(&cands, self.active_tab)?;
+        let p = self.tabs[i].player.read(cx);
+        Some((i, p.video.clone()?, p.paused))
+    }
+
+    /// Shows the currently playing video: switches to its tab and opens the
+    /// video's page there. Playback itself is left alone.
+    fn go_to_playing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((index, video, _)) = self.playing_target(cx) else { return };
+        let route = if index == self.active_tab { self.route.clone() } else { self.tabs[index].route.clone() };
+        let target = match &route {
+            Route::Watch { id, playlist, .. } if *id == video.id => Route::Watch { id: video.id.clone(), playlist: playlist.clone(), start: None },
+            Route::Shorts(Some(id)) if *id == video.id && video.is_short && !store::settings_snapshot().shorts_in_player => Route::Shorts(Some(video.id.clone())),
+            _ => Route::Watch { id: video.id.clone(), playlist: None, start: None },
+        };
+        if index != self.active_tab {
+            self.switch_tab(index, window, cx);
+        }
+        let already = matches!(
+            (&self.route, &target),
+            (Route::Watch { id: a, .. }, Route::Watch { id: b, .. }) | (Route::Shorts(Some(a)), Route::Shorts(Some(b))) if a == b
+        );
+        if !already {
+            self.go(target, window, cx);
+        }
+    }
+
+    /// Play button beside Home that jumps to the currently playing video.
+    /// `sticky` builds the copy shown in the tab rail's sticky overlay.
+    fn now_playing_button(&self, sticky: bool, cx: &mut Context<Self>) -> AnyElement {
+        let p = pal(cx);
+        let target = self.playing_target(cx);
+        let playing = matches!(&target, Some((_, _, false)));
+        let tip = match &target {
+            Some((_, video, _)) if !video.title.is_empty() => video.title.clone(),
+            Some(_) => t("Video").to_string(),
+            None => t("No video playing").to_string(),
+        };
+        let btn = div()
+            .id(if sticky { "tab-sticky-play" } else { "tab-play" })
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(px(30.))
+            .rounded_lg()
+            .when(playing, |d| d.bg(p.accent.opacity(0.16)).border_1().border_color(p.accent))
+            .when(target.is_some(), |d| d.cursor_pointer().hover(|d| d.bg(p.hover)))
+            .child(icon("play").size_4().text_color(if target.is_none() { p.text3 } else if playing { p.accent } else { p.text2 }))
+            .on_click(cx.listener(|this, _, window, cx| this.go_to_playing(window, cx)));
+        btn.tooltip(move |window, cx| {
+            let tip = tip.clone();
+            gpui_kit::component::tooltip::Tooltip::element(move |_, _| div().text_sm().child(tip.clone())).build(window, cx)
+        })
+        .into_any_element()
+    }
+
+    /// Home button copy for the tab rail's sticky overlay.
+    fn sticky_home_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = pal(cx);
+        let active = self.active_tab == 0;
+        div()
+            .id("tab-sticky-home")
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(px(30.))
+            .rounded_lg()
+            .cursor_pointer()
+            .when(active, |d| d.bg(p.surface2))
+            .when(!active, |d| d.hover(|d| d.bg(p.hover)))
+            .on_click(cx.listener(|this, _, window, cx| this.switch_tab(0, window, cx)))
+            .child(icon("house").size_4().text_color(if active { p.accent } else { p.text2 }))
+            .into_any_element()
+    }
+
+    /// A tab-group pill. `sticky` builds the copy shown in the tab rail's
+    /// sticky overlay while the group's tabs are scrolled through.
+    fn group_pill(&self, g: &TabGroup, p: Pal, sticky: bool, cx: &mut Context<Self>) -> AnyElement {
+        let gid = g.id;
+        let icon_color: Hsla = rgb(g.color).into();
+        div()
+            .id(if sticky { ("rail-g-sticky", gid) } else { ("rail-g", gid) })
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .h(px(30.))
+            .px_3()
+            .rounded_lg()
+            .bg(p.surface2)
+            .cursor_pointer()
+            .hover(move |d| d.bg(p.hover))
+            .when(self.drag_hover_group == Some(gid), |d| d.border_2().border_color(p.accent))
+            .child(icon(&g.icon).size_4().text_color(icon_color))
+            .child(div().text_sm().text_color(p.text).child(g.name.clone()))
+            .child(icon(if g.collapsed { "chevron-right" } else { "chevron-down" }).size_3().text_color(p.text2))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(g) = this.groups.iter_mut().find(|x| x.id == gid) {
+                    g.collapsed = !g.collapsed;
+                }
+                this.save_tabs(cx);
+                cx.notify();
+            }))
+            .on_aux_click(cx.listener(move |this, _, window, cx| this.open_group_editor(gid, window, cx)))
+            .on_drag_move::<TabDrag>(cx.listener(move |this, _, _, cx| {
+                // only clicking a group toggles it; a drag highlights it
+                let changed = this.drag_hover_group != Some(gid);
+                this.drag_hover_group = Some(gid);
+                if changed {
+                    cx.notify();
+                }
+            }))
+            .on_drop::<TabDrag>(cx.listener(move |this, drag: &TabDrag, _, cx| this.assign_group(drag.id, Some(gid), cx)))
+            .into_any_element()
+    }
+
     fn render_tabs(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let p = pal(cx);
         let mut tabs = div()
@@ -2188,48 +2375,17 @@ impl AppView {
             .gap_1()
             .flex_1()
             .min_w_0()
-            .overflow_x_scroll();
+            .overflow_x_scroll()
+            .track_scroll(&self.tab_scroll)
+            .on_scroll(cx.listener(|_, _, _, cx| cx.notify()));
         // Group pills: collected here, inserted right after the Home tab below.
         let mut group_pills: std::collections::HashMap<u64, AnyElement> = std::collections::HashMap::new();
+        // group of each direct child of the scroll rail, in order, so the
+        // sticky overlay can tell which group's pill has scrolled off
+        let mut child_groups: Vec<Option<u64>> = Vec::new();
         let mut rail_tabs: Vec<Option<AnyElement>> = (0..self.tabs.len()).map(|_| None).collect();
         for g in self.groups.clone() {
-            let gid = g.id;
-            let icon_color: Hsla = rgb(g.color).into();
-            group_pills.insert(gid,
-                div()
-                    .id(("rail-g", gid))
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap_2()
-                    .h(px(30.))
-                    .px_3()
-                    .rounded_lg()
-                    .bg(p.surface2)
-                    .cursor_pointer()
-                    .hover(move |d| d.bg(p.hover))
-                    .when(self.drag_hover_group == Some(gid), |d| d.border_2().border_color(p.accent))
-                    .child(icon(&g.icon).size_4().text_color(icon_color))
-                    .child(div().text_sm().text_color(p.text).child(g.name.clone()))
-                    .child(icon(if g.collapsed { "chevron-right" } else { "chevron-down" }).size_3().text_color(p.text2))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(g) = this.groups.iter_mut().find(|x| x.id == gid) {
-                            g.collapsed = !g.collapsed;
-                        }
-                        this.save_tabs(cx);
-                        cx.notify();
-                    }))
-                    .on_aux_click(cx.listener(move |this, _, window, cx| this.open_group_editor(gid, window, cx)))
-                    .on_drag_move::<TabDrag>(cx.listener(move |this, _, _, cx| {
-                        // only clicking a group toggles it; a drag highlights it
-                        let changed = this.drag_hover_group != Some(gid);
-                        this.drag_hover_group = Some(gid);
-                        if changed {
-                            cx.notify();
-                        }
-                    }))
-                    .on_drop::<TabDrag>(cx.listener(move |this, drag: &TabDrag, _, cx| this.assign_group(drag.id, Some(gid), cx)))
-                    .into_any_element());
+            group_pills.insert(g.id, self.group_pill(&g, p, false, cx));
         }
         for i in 0..self.tabs.len() {
             let active = i == self.active_tab;
@@ -2359,12 +2515,18 @@ impl AppView {
         let mut rail = tabs;
         if let Some(home) = rail_tabs.get_mut(0).and_then(|x| x.take()) {
             rail = rail.child(home);
+            child_groups.push(None);
+            // Now Playing sits right after Home, inside the rail; the
+            // sticky overlay below keeps both pinned while it scrolls
+            rail = rail.child(self.now_playing_button(false, cx));
+            child_groups.push(None);
         }
         for i in 1..self.tabs.len() {
             let route = if i == self.active_tab { &self.route } else { &self.tabs[i].route };
             if matches!(route, Route::Social | Route::Room) {
                 if let Some(el) = rail_tabs.get_mut(i).and_then(|x| x.take()) {
                     rail = rail.child(el);
+                    child_groups.push(None);
                 }
             }
         }
@@ -2392,16 +2554,48 @@ impl AppView {
                 Animation::new(std::time::Duration::from_millis(120)).with_easing(ease_out_quint()),
                 |el, delta| el.opacity(0.85 + 0.15 * delta),
             ));
+            child_groups.push(Some(g.id));
         }
         for i in 1..self.tabs.len() {
             let route = if i == self.active_tab { &self.route } else { &self.tabs[i].route };
             if self.tabs[i].group.is_none() && !matches!(route, Route::Social | Route::Room) {
                 if let Some(el) = rail_tabs.get_mut(i).and_then(|x| x.take()) {
                     rail = rail.child(el);
+                    child_groups.push(None);
                 }
             }
         }
         tabs = rail;
+        // GPUI has no CSS-style sticky positioning, so once the rail is
+        // scrolled, copies of Home / Now Playing / the current group's pill
+        // are drawn over its left edge (opaque, so what scrolls underneath
+        // stays hidden) until the originals scroll back into view.
+        let scroll_x: f32 = self.tab_scroll.offset().x.into();
+        let sticky_overlay: Option<AnyElement> = (scroll_x < -0.5).then(|| {
+            let bounds: Vec<(f32, f32)> = (0..child_groups.len())
+                .map(|i| self.tab_scroll.bounds_for_item(i).map(|b| (b.left().into(), b.right().into())).unwrap_or((0., 0.)))
+                .collect();
+            let visible_left: f32 = (self.tab_scroll.bounds().left() - self.tab_scroll.offset().x).into();
+            let mut overlay = div()
+                .id("tab-sticky")
+                .absolute()
+                .left_0()
+                .top_0()
+                .bottom_0()
+                .flex()
+                .items_center()
+                .gap_1()
+                .bg(p.bg)
+                .pr_1()
+                .child(self.sticky_home_button(cx))
+                .child(self.now_playing_button(true, cx));
+            if let Some(gid) = pick_sticky_group(&bounds, &child_groups, visible_left) {
+                if let Some(g) = self.groups.iter().find(|g| g.id == gid).cloned() {
+                    overlay = overlay.child(self.group_pill(&g, p, true, cx));
+                }
+            }
+            overlay.into_any_element()
+        });
         let plus = div()
             .id("tab-new")
             .on_click(cx.listener(|this, _, _, cx| {
@@ -2445,7 +2639,17 @@ impl AppView {
                 .bg(p.bg)
                 .border_b_1()
                 .border_color(p.border)
-                .child(tabs)
+                .child(
+                    div()
+                        .id("tabs-wrap")
+                        .relative()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .child(tabs)
+                        .when_some(sticky_overlay, |d, el| d.child(el)),
+                )
                 .child(plus)
                 .child(grid)
                 .into_any_element(),
@@ -4032,11 +4236,6 @@ impl AppView {
             .on_click(|ev: &ClickEvent, window, cx| {
                 let pos = ev.position();
                 let items = vec![
-                    MenuItem::new("rotate-cw", t("Refresh"), |window, cx| {
-                        if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
-                            app.update(cx, |a, cx| a.refresh(window, cx));
-                        }
-                    }),
                     MenuItem::new("bell", t("Notifications"), move |_, cx| open_notifications(pos, cx)),
                     MenuItem::new("send", t("Messages"), |window, cx| open_social_inbox(window, cx)),
                     MenuItem::new("users", t("Social"), |window, cx| open_social(window, cx)),
@@ -4090,23 +4289,25 @@ impl AppView {
                             .when(!can_back, |d| d.opacity(0.35))
                             .on_click(cx.listener(|this, _, window, cx| this.back(window, cx))),
                     )
+                    // Refresh is a core nav control: always visible. Only the
+                    // decorative logo gives way on narrow windows.
+                    .child(icon_button("refresh", "rotate-cw", cx).on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx))))
                     .when(!narrow, |d| {
-                        d.child(icon_button("refresh", "rotate-cw", cx).on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx))))
-                            .child(
-                                div()
-                                    .id("logo")
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .ml_2()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, window, cx| this.go(Route::Home, window, cx)))
-                                    .child(crate::ui::logo(px(28.))),
-                            )
+                        d.child(
+                            div()
+                                .id("logo")
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .ml_2()
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, window, cx| this.go(Route::Home, window, cx)))
+                                .child(crate::ui::logo(px(28.))),
+                        )
                     }),
             )
             // Native caption hit testing must leave the controls clickable.
-            .child(drag_gap("drag-l").flex_1().min_w(px(24.)))
+            .child(drag_gap("drag-l").flex_1().min_w(if narrow { px(8.) } else { px(24.) }))
             .child(
                 div()
                     .relative()
@@ -4206,7 +4407,7 @@ impl AppView {
                         )
                     }),
             )
-            .child(drag_gap("drag-r").flex_1().min_w(px(24.)))
+            .child(drag_gap("drag-r").flex_1().min_w(if narrow { px(8.) } else { px(24.) }))
             .child({
                 let mut right = div().flex().items_center().gap_1();
                 if narrow {

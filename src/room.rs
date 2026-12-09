@@ -23,7 +23,7 @@ pub struct Friend {
     pub name: String,
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Config {
     pub relay: String,
     pub token: String,
@@ -31,6 +31,27 @@ pub struct Config {
     /// this install's stable friend code
     pub me: String,
     pub friends: Vec<Friend>,
+    /// Keep videos played in a room in watch history and resume positions.
+    /// Defaults to on so configs saved before this option keep their setting.
+    #[serde(default = "yes")]
+    pub save_history: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            relay: String::new(),
+            token: String::new(),
+            name: String::new(),
+            me: String::new(),
+            friends: Vec::new(),
+            save_history: true,
+        }
+    }
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -400,6 +421,20 @@ pub fn save_settings(relay: String, token: String, name: String, cx: &mut App) {
         g.cfg.name = name.trim().to_string();
     }
     save_cfg(&g.cfg);
+}
+
+/// Turns watch-history saving on or off for this device's room playback.
+/// Every member controls their own history, so this is not sent to the room.
+pub fn set_save_history(on: bool, cx: &mut App) {
+    {
+        let r = cx.default_global::<Room>();
+        let mut g = r.inner.lock().unwrap();
+        g.cfg.save_history = on;
+        save_cfg(&g.cfg);
+    }
+    if let Some(pe) = crate::ui::app::room_player(cx) {
+        pe.update(cx, |p, _| p.save_history = on);
+    }
 }
 
 pub fn connect(cx: &mut App) {
@@ -1806,5 +1841,18 @@ mod queue_tests {
         assert_eq!(moved_pos(0, 2, 0), 1);
         // a move that stays before the current row leaves it alone
         assert_eq!(moved_pos(3, 1, 0), 3);
+    }
+}
+
+#[cfg(test)]
+mod config_tests {
+    use super::Config;
+
+    #[test]
+    fn old_configs_keep_history_on() {
+        let json = r#"{"relay":"relay:8930","token":"t","name":"Me","me":"id","friends":[]}"#;
+        let cfg: Config = serde_json::from_str(json).unwrap();
+        assert!(cfg.save_history);
+        assert_eq!(cfg.relay, "relay:8930");
     }
 }

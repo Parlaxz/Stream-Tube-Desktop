@@ -110,6 +110,8 @@ pub struct Player {
     pub show_stats: bool,
     /// The video was playing when its tab was left; resume it when the tab is shown again.
     resume_on_show: bool,
+    /// Write this player's playback to watch history (rooms can turn it off).
+    pub save_history: bool,
 }
 
 impl EventEmitter<PlayerEvent> for Player {}
@@ -271,6 +273,7 @@ impl Player {
             audio_track: None,
             show_stats: false,
             resume_on_show: false,
+            save_history: true,
         }
         .with_cx(cx)
     }
@@ -737,11 +740,13 @@ impl Player {
     pub fn save_progress(&mut self, force: bool) {
         if let Some(v) = &self.video {
             if force || self.time > 0.0 {
-                // the periodic save goes to a background thread; a forced one (switching
-                // videos, the end, quitting) is written before going on
-                store::history_progress_queued(&v.id, self.time, self.duration, force);
+                if self.save_history {
+                    // the periodic save goes to a background thread; a forced one (switching
+                    // videos, the end, quitting) is written before going on
+                    store::history_progress_queued(&v.id, self.time, self.duration, force);
+                    crate::api::web::report_progress(&v.id, self.time, !self.paused);
+                }
                 self.last_progress_save = self.time;
-                crate::api::web::report_progress(&v.id, self.time, !self.paused);
             }
         }
     }
@@ -806,10 +811,12 @@ impl Player {
             cx.drop_image(old, None);
         }
         let _ = mpv.command(&["stop"]);
-        store::history_add(&video);
-        // with the browser sign-in, the video goes into the account's YouTube history
-        // and the position reported as it plays is where other devices resume
-        crate::api::web::report_start(&video.id, self.duration);
+        if self.save_history {
+            store::history_add(&video);
+            // with the browser sign-in, the video goes into the account's YouTube history
+            // and the position reported as it plays is where other devices resume
+            crate::api::web::report_start(&video.id, self.duration);
+        }
         self.sync_idle(cx);
         let s = store::settings_snapshot();
         let id = video.id.clone();
