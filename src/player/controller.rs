@@ -1363,6 +1363,13 @@ impl Player {
         self.seek(t, "absolute+exact");
     }
 
+    /// Jumps to the latest point of a live stream (the "LIVE" button).
+    pub fn seek_to_live(&mut self) {
+        if let Some(t) = live_edge(self.duration, self.cache_time, self.cache_ranges.as_deref()) {
+            self.seek_to(t);
+        }
+    }
+
     pub fn seek_interactive(&mut self, t: f64) {
         // Landing on a keyframe avoids fetching and decoding an extra GOP
         // before showing the picture after a large jump through an HLS VOD.
@@ -2124,6 +2131,18 @@ mod caption_tests {
     }
 }
 
+/// Latest playable point of a live stream: the farthest of mpv's duration (the
+/// live playlist end), the buffered end, and the seekable-range end, backed
+/// off 2s so the seek lands on data rather than the still-moving edge.
+fn live_edge(duration: f64, cache_time: f64, ranges: Option<&[(f64, f64)]>) -> Option<f64> {
+    let end = [duration, cache_time]
+        .into_iter()
+        .chain(ranges.unwrap_or_default().iter().map(|&(_, end)| end))
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .fold(0.0, f64::max);
+    (end > 0.0).then_some((end - 2.0).max(0.0))
+}
+
 fn clamp_seek(t: f64, duration: f64) -> f64 {
     if duration > 0.0 {
         t.clamp(0.0, (duration - 0.1).max(0.0))
@@ -2157,6 +2176,21 @@ mod chapter_tests {
         assert_eq!(chapter_target(&c, 60.0, -1), Some(0.0));
         assert_eq!(chapter_target(&c, 10.0, -1), Some(0.0));
         assert_eq!(chapter_target(&[], 10.0, 1), None);
+    }
+}
+
+#[cfg(test)]
+mod live_edge_tests {
+    use super::live_edge;
+
+    #[::core::prelude::v1::test]
+    fn picks_the_latest_known_end_minus_a_small_backoff() {
+        assert_eq!(live_edge(3600.0, 3500.0, None), Some(3598.0));
+        assert_eq!(live_edge(0.0, 3500.0, Some(&[(3400.0, 3550.0)])), Some(3548.0));
+        assert_eq!(live_edge(f64::INFINITY, 120.0, None), Some(118.0));
+        assert_eq!(live_edge(1.0, 0.0, None), Some(0.0));
+        assert_eq!(live_edge(0.0, 0.0, None), None);
+        assert_eq!(live_edge(f64::NAN, f64::INFINITY, Some(&[])), None);
     }
 }
 

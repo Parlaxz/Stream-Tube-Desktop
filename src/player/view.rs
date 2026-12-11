@@ -1579,7 +1579,29 @@ impl PlayerView {
                     }),
             )
             .when(show_vol_level, |d| d.child(div().mx_3().h_4().w(px(1.)).bg(hsla(0., 0., 1., 0.3))))
-            .child(div().ml_2().text_sm().whitespace_nowrap().text_color(white()).child(time_text))
+            .when(is_live, |d| {
+                d.child(
+                    div()
+                        .id("c-live")
+                        .ml_2()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(hsla(0., 0., 1., 0.15)))
+                        .text_sm()
+                        .whitespace_nowrap()
+                        .text_color(white())
+                        .child(time_text.clone())
+                        .tooltip(|window, cx| component::tooltip::Tooltip::new(translate("Go to live")).build(window, cx))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.player.update(cx, |p, _| p.seek_to_live());
+                            this.poke(cx);
+                        })),
+                )
+            })
+            .when(!is_live, |d| d.child(div().ml_2().text_sm().whitespace_nowrap().text_color(white()).child(time_text.clone())))
             .when_some(chapter_title.filter(|_| !narrow && !store::settings_snapshot().hide_chapters), |d, c| {
                 d.child(
                     div()

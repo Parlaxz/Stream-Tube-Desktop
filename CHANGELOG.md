@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.2
+
+### Player
+
+- The **LIVE** label in the player controls is now a button. Clicking it jumps to the latest point of a live stream.
+
 ## 1.0.1
 
 ### Tabs
