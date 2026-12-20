@@ -7,9 +7,11 @@
 //! is what other devices resume from.
 //!
 //! Signing in happens in a real browser (Edge, Chrome, Brave or Chromium) started
-//! with its own empty profile. The app reads that profile's youtube.com cookies over
-//! the browser's local debugging port once sign-in is done, then closes the browser
-//! and deletes the profile. Nothing else from the user's browsers is read.
+//! with its own empty profile. Google refuses sign-in in a browser controlled over
+//! DevTools ("This browser or app may not be secure"), so the window is a plain
+//! browser with nothing attached. Once sign-in is done it closes and a hidden copy
+//! reads the profile's youtube.com cookies over a private pipe; the profile is then
+//! deleted. Nothing else from the user's browsers is read.
 use super::http;
 use anyhow::{Context, Result, anyhow};
 use parking_lot::Mutex;
@@ -367,7 +369,7 @@ pub fn browser_name() -> Option<String> {
     find_browser().map(|(n, _)| n)
 }
 
-/// The sign-in browser's DevTools connection. It runs over a pair of pipes that
+/// The hidden browser's DevTools connection. It runs over a pair of pipes that
 /// only this process holds (`--remote-debugging-pipe`), not a loopback port that
 /// any local process could connect to and read the fresh Google cookies from.
 struct Cdp {
@@ -505,59 +507,277 @@ fn youtube_cookies(list: &[Value]) -> BTreeMap<String, String> {
 
 /// Opens a browser window for the user to sign in to YouTube and waits until they
 /// have. Returns the account name. `cancel` stops waiting and closes the browser.
+///
+/// The sign-in window has no DevTools attached so Google accepts the sign-in. Once
+/// it closes, a hidden copy of the browser reads the profile's cookies over the
+/// private pipes, and the temporary profile is deleted.
 pub fn browser_sign_in(cancel: Arc<AtomicBool>) -> Result<String> {
     let (_, exe) = find_browser().ok_or_else(|| {
         anyhow!("No supported browser found. Install Google Chrome, Microsoft Edge, Brave or Chromium, or import a cookies.txt file instead.")
     })?;
-    let profile = crate::store::data_dir().join("signin-browser");
-    let _ = std::fs::remove_dir_all(&profile);
-    std::fs::create_dir_all(&profile)?;
-    let mut cmd = std::process::Command::new(&exe);
-    cmd.arg(format!("--user-data-dir={}", profile.display()))
-        .args(["--no-first-run", "--no-default-browser-check", "--disable-sync", "--new-window"])
-        .arg(SIGN_IN_URL);
-    if let Some(p) = crate::store::proxy_setting() {
-        cmd.arg(format!("--proxy-server={p}"));
+    // the profile folder older versions used
+    let _ = std::fs::remove_dir_all(crate::store::data_dir().join("signin-browser"));
+    let profile = crate::store::data_dir().join(format!("signin-browser-{:016x}", rand::random::<u64>()));
+    let mut dir = std::fs::DirBuilder::new();
+    dir.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        dir.mode(0o700);
     }
-    let (mut cdp, browser_ends) = Cdp::attach(&mut cmd)?;
-    let mut child = cmd.spawn().context("couldn't start the browser")?;
-    drop(browser_ends);
-    let started = Instant::now();
-    let result = loop {
-        std::thread::sleep(Duration::from_millis(1500));
-        if cancel.load(Ordering::Relaxed) {
-            break Err(anyhow!("cancelled"));
-        }
-        if let Ok(Some(_)) = child.try_wait() {
-            // the user closed the window; the browser may have handed off to an
-            // already running copy, but with our own profile that doesn't happen
-            break Err(anyhow!("The browser was closed before sign-in finished."));
-        }
-        if started.elapsed() > Duration::from_secs(20 * 60) {
-            break Err(anyhow!("Sign-in timed out."));
-        }
-        let Ok(list) = cdp.cookies() else { continue };
-        let cookies = youtube_cookies(&list);
-        if has_login(&cookies) && cookies.contains_key("LOGIN_INFO") {
-            break Ok(cookies);
-        }
-    };
-    cdp.close_browser();
-    for _ in 0..20 {
-        if let Ok(Some(_)) = child.try_wait() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(250));
-    }
-    let _ = child.kill();
-    let _ = child.wait();
+    dir.create(&profile)?;
+    let result = sign_in_window(&exe, &profile, &cancel).and_then(|()| read_signed_in_profile(&exe, &profile, &cancel));
     for _ in 0..8 {
         if std::fs::remove_dir_all(&profile).is_ok() || !profile.exists() {
             break;
         }
         std::thread::sleep(Duration::from_millis(500));
     }
-    connect(result?)
+    let cookies = result?;
+    anyhow::ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
+    connect(cookies)
+}
+
+fn sign_in_command(exe: &std::path::Path, profile: &std::path::Path) -> std::process::Command {
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg(format!("--user-data-dir={}", profile.display()))
+        .args(["--no-first-run", "--no-default-browser-check", "--disable-sync"]);
+    // the window and the headless copy must encrypt cookies with the same key
+    #[cfg(target_os = "linux")]
+    cmd.arg("--password-store=basic");
+    #[cfg(target_os = "macos")]
+    cmd.arg("--use-mock-keychain");
+    if let Some(p) = crate::store::proxy_setting() {
+        cmd.arg(format!("--proxy-server={p}"));
+    }
+    cmd
+}
+
+fn profile_in_use(profile: &std::path::Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let lock = profile.join("lockfile");
+        if !lock.exists() {
+            return false;
+        }
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&lock)
+            .is_err()
+    }
+    #[cfg(unix)]
+    {
+        profile.join("SingletonLock").symlink_metadata().is_ok()
+    }
+}
+
+/// A plain browser window, with nothing attached to it, for the user to sign in.
+/// Closes the browser once sign-in is detected so it writes its cookies to disk.
+fn sign_in_window(exe: &std::path::Path, profile: &std::path::Path, cancel: &AtomicBool) -> Result<()> {
+    let mut child = sign_in_command(exe, profile).args(["--new-window", SIGN_IN_URL]).spawn().context("couldn't start the browser")?;
+    let started = Instant::now();
+    let mut detached = false;
+    let result = loop {
+        std::thread::sleep(Duration::from_millis(1000));
+        if cancel.load(Ordering::Relaxed) {
+            break Err(anyhow!("cancelled"));
+        }
+        // On Windows, Chromium locks Default/Network/Cookies exclusively while running,
+        // so also detect that the empty sign-in profile has reached youtube.com.
+        // A detached browser stays open, so let the user close it before reading.
+        if (profile_has_login(profile) || profile_reached_youtube(profile)) && (!detached || !profile_in_use(profile)) {
+            break Ok(());
+        }
+        if !detached {
+            if let Ok(Some(_)) = child.try_wait() {
+                // Some browsers (e.g. Edge with Startup Boost or wrapper launchers)
+                // hand off to a background process and exit the initial PID right
+                // after opening the window.
+                if started.elapsed() < Duration::from_secs(6) {
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                if profile_in_use(profile) {
+                    detached = true;
+                    continue;
+                }
+                // closing the window after signing in is as good as confirming
+                break if wait_for_profile_login(profile) {
+                    Ok(())
+                } else {
+                    Err(anyhow!("The browser was closed before sign-in finished."))
+                };
+            }
+        } else if !profile_in_use(profile) {
+            break if wait_for_profile_login(profile) {
+                Ok(())
+            } else {
+                Err(anyhow!("The browser was closed before sign-in finished."))
+            };
+        }
+        if started.elapsed() > Duration::from_secs(20 * 60) {
+            break Err(anyhow!("Sign-in timed out."));
+        }
+    };
+    if !detached {
+        close_gracefully(&mut child);
+    }
+    wait_for_profile_release(profile);
+    if result.is_ok() && !profile_in_use(profile) && !wait_for_profile_login(profile) {
+        return Err(anyhow!("YouTube opened without a signed-in account. Sign in to Google in the browser window, then try again."));
+    }
+    result
+}
+
+/// Asks the browser to close its windows, as clicking X would, so it writes its
+/// cookies to disk; it is killed if it hasn't gone after a few seconds.
+fn close_gracefully(child: &mut std::process::Child) {
+    if !matches!(child.try_wait(), Ok(Some(_))) {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let _ = std::process::Command::new("taskkill")
+                .args(["/PID", &child.id().to_string()])
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+        #[cfg(unix)]
+        {
+            let _ = std::process::Command::new("kill")
+                .args(["-TERM", &child.id().to_string()])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+    wait_for_browser_exit(child);
+}
+
+fn wait_for_browser_exit(child: &mut std::process::Child) {
+    for _ in 0..40 {
+        if let Ok(Some(_)) = child.try_wait() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Waits briefly for Chromium's background/network subprocesses to release the profile
+/// lock after the main browser window closes, so cookies are flushed and readable.
+fn wait_for_profile_release(profile: &std::path::Path) {
+    for _ in 0..35 {
+        if !profile_in_use(profile) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+}
+
+/// Retries reading the cookie store briefly after browser exit while the Network Service
+/// finishes flushing and unlocking `Default/Network/Cookies`.
+fn wait_for_profile_login(profile: &std::path::Path) -> bool {
+    for i in 0..15 {
+        if profile_has_login(profile) {
+            return true;
+        }
+        if i + 1 < 15 {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+    false
+}
+
+/// Whether the temporary sign-in profile has landed on `https://www.youtube.com/`.
+///
+/// The browser starts on `accounts.google.com/ServiceLogin` in an empty profile and only
+/// navigates to `www.youtube.com` once sign-in redirects there. Unlike `Cookies`, these
+/// storage markers remain readable on Windows while the browser is open.
+fn profile_reached_youtube(profile: &std::path::Path) -> bool {
+    if profile.join("Default/IndexedDB/https_www.youtube.com_0.indexeddb.leveldb").is_dir() {
+        return true;
+    }
+    let sw_dir = profile.join("Default/Service Worker/Database");
+    let Ok(entries) = std::fs::read_dir(sw_dir) else { return false };
+    const NEEDLE: &[u8] = b"https://www.youtube.com/";
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name == "LOCK" {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_file() || meta.len() > 2 * 1024 * 1024 {
+            continue;
+        }
+        if let Ok(bytes) = std::fs::read(entry.path())
+            && bytes.windows(NEEDLE.len()).any(|w| w == NEEDLE)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether the profile's cookie store holds a signed-in YouTube session. Only the
+/// cookie names are read; the values stay encrypted on disk.
+fn profile_has_login(profile: &std::path::Path) -> bool {
+    ["Default/Network/Cookies", "Default/Cookies"].iter().any(|file| {
+        let path = profile.join(file);
+        if !path.is_file() {
+            return false;
+        }
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let Ok(db) = rusqlite::Connection::open_with_flags(&path, flags) else { return false };
+        let _ = db.busy_timeout(Duration::from_millis(200));
+        let Ok(mut query) = db.prepare("SELECT name FROM cookies WHERE host_key IN ('.youtube.com', 'youtube.com', 'www.youtube.com')") else {
+            return false;
+        };
+        let Ok(rows) = query.query_map([], |r| r.get::<_, String>(0)) else { return false };
+        let names: Vec<String> = rows.filter_map(Result::ok).collect();
+        cookie_names_signed_in(&names)
+    })
+}
+
+fn cookie_names_signed_in(names: &[String]) -> bool {
+    let has = |name: &str| names.iter().any(|n| n == name);
+    has("LOGIN_INFO") && (has("SAPISID") || has("__Secure-3PAPISID")) && (has("SID") || has("__Secure-3PSID"))
+}
+
+/// The same profile in a hidden browser, which DevTools may control, reads the cookies.
+fn read_signed_in_profile(exe: &std::path::Path, profile: &std::path::Path, cancel: &AtomicBool) -> Result<BTreeMap<String, String>> {
+    let mut cmd = sign_in_command(exe, profile);
+    cmd.args(["--headless=new", ORIGIN]);
+    let (mut cdp, browser_ends) = Cdp::attach(&mut cmd)?;
+    let mut child = cmd.spawn().context("couldn't start the browser")?;
+    drop(browser_ends);
+    let started = Instant::now();
+    let result = loop {
+        std::thread::sleep(Duration::from_millis(500));
+        if cancel.load(Ordering::Relaxed) {
+            break Err(anyhow!("cancelled"));
+        }
+        if let Ok(Some(_)) = child.try_wait() {
+            break Err(anyhow!("The browser closed before the sign-in could be read."));
+        }
+        if let Ok(list) = cdp.cookies() {
+            let cookies = youtube_cookies(&list);
+            if has_login(&cookies) && cookies.contains_key("LOGIN_INFO") {
+                break Ok(cookies);
+            }
+        }
+        if started.elapsed() > Duration::from_secs(30) {
+            break Err(anyhow!("Couldn't read the YouTube sign-in from the browser. Try again, or import a cookies.txt file instead."));
+        }
+    };
+    cdp.close_browser();
+    wait_for_browser_exit(&mut child);
+    result
 }
 
 /// Reads a Netscape-format cookies.txt (as saved by "Get cookies.txt" style
@@ -583,6 +803,64 @@ pub fn import_cookies_txt(path: &std::path::Path) -> Result<String> {
         return Err(anyhow!("No youtube.com cookies in that file."));
     }
     connect(cookies)
+}
+
+#[cfg(test)]
+mod sign_in_cookie_tests {
+    #[test]
+    fn needs_login_info_and_both_session_cookies() {
+        let names = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(super::cookie_names_signed_in(&names(&["LOGIN_INFO", "SAPISID", "SID", "PREF"])));
+        assert!(super::cookie_names_signed_in(&names(&["LOGIN_INFO", "__Secure-3PAPISID", "__Secure-3PSID"])));
+        assert!(!super::cookie_names_signed_in(&names(&["SAPISID", "SID"])));
+        assert!(!super::cookie_names_signed_in(&names(&["LOGIN_INFO", "PREF", "VISITOR_INFO1_LIVE"])));
+    }
+
+    #[test]
+    fn sign_in_window_is_not_devtools_controlled() {
+        let cmd = super::sign_in_command(std::path::Path::new("chrome"), std::path::Path::new("profile"));
+        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(args.iter().any(|a| a.starts_with("--user-data-dir=")));
+        assert!(!args.iter().any(|a| a.contains("remote-debugging")), "Google rejects a DevTools-controlled sign-in window");
+    }
+
+    #[test]
+    fn detects_youtube_navigation_in_profile_markers() {
+        let base = std::env::temp_dir().join(format!("st-yt-marker-{}-{:016x}", std::process::id(), rand::random::<u64>()));
+        std::fs::create_dir_all(&base).unwrap();
+        assert!(!super::profile_reached_youtube(&base));
+
+        let sw = base.join("Default/Service Worker/Database");
+        std::fs::create_dir_all(&sw).unwrap();
+        std::fs::write(sw.join("000003.log"), b"origin: https://accounts.google.com/").unwrap();
+        assert!(!super::profile_reached_youtube(&base));
+        std::fs::write(sw.join("000004.log"), b"scope: https://www.youtube.com/sw.js").unwrap();
+        assert!(super::profile_reached_youtube(&base));
+        let _ = std::fs::remove_dir_all(&sw);
+        assert!(!super::profile_reached_youtube(&base));
+
+        std::fs::create_dir_all(base.join("Default/IndexedDB/https_www.youtube.com_0.indexeddb.leveldb")).unwrap();
+        assert!(super::profile_reached_youtube(&base));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn reads_signed_in_cookie_names_from_temp_profile() {
+        let base = std::env::temp_dir().join(format!("st-cookies-{}-{:016x}", std::process::id(), rand::random::<u64>()));
+        let net = base.join("Default/Network");
+        std::fs::create_dir_all(&net).unwrap();
+        let db = rusqlite::Connection::open(net.join("Cookies")).unwrap();
+        db.execute("CREATE TABLE cookies (host_key TEXT, name TEXT)", []).unwrap();
+        db.execute("INSERT INTO cookies VALUES ('.youtube.com', 'PREF')", []).unwrap();
+        assert!(!super::profile_has_login(&base));
+        db.execute("INSERT INTO cookies VALUES ('.youtube.com', 'LOGIN_INFO')", []).unwrap();
+        db.execute("INSERT INTO cookies VALUES ('.youtube.com', '__Secure-3PAPISID')", []).unwrap();
+        db.execute("INSERT INTO cookies VALUES ('.youtube.com', '__Secure-3PSID')", []).unwrap();
+        drop(db);
+        assert!(super::profile_has_login(&base));
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
 
 // ───────────── reporting what is watched ─────────────
