@@ -5939,7 +5939,9 @@ impl Render for AppView {
                     });
                     let up = weak;
                     window.on_mouse_event(move |ev: &gpui_kit::MouseUpEvent, phase, _, cx| {
-                        if phase != gpui_kit::DispatchPhase::Bubble {
+                        // Capture: dialogs stop the bubble phase on click, which would
+                        // leave a stale left_down behind and open the tab grid on the next right-click.
+                        if phase != gpui_kit::DispatchPhase::Capture {
                             return;
                         }
                         let left = ev.button == MouseButton::Left;
