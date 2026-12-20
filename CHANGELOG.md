@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.7
+
+### Fixed
+
+- Browser sign-in works again. Google refused the sign-in window with "This browser or app may not be secure" because the window was controlled by DevTools; it now opens as a plain browser window, and a hidden copy reads the cookies after sign-in.
+
 ## 1.0.2
 
 ### Player
