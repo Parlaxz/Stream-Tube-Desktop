@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.8
+
+### Fixed
+
+- Right-clicking a video after saving a video to a playlist no longer opens the tab manager. Clicking inside a dialog no longer leaves the left mouse button stuck in the "down" state.
+
 ## 1.0.7
 
 ### Fixed
