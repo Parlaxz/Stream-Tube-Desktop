@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.9
+
+### Rooms
+
+- Room settings now has a **Disable history tracking** toggle (off by default). When it is on, videos played in a room are not saved to watch history or resume positions, and playback is not reported to YouTube.
+
 ## 1.0.8
 
 ### Fixed
