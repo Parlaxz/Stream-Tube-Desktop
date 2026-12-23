@@ -286,15 +286,17 @@ impl RoomPage {
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .child(div().text_sm().text_color(p.text).child("Save to watch history"))
-                        .child(div().text_xs().text_color(p.text2).child("Keep room videos in your history and resume positions.")),
+                        .child(div().text_sm().text_color(p.text).child("Disable history tracking"))
+                        .child(div().text_xs().text_color(p.text2).child("Do not add room videos to your watch history or resume positions.")),
                 )
-                .child(button("room-save-history", if save_history { "On" } else { "Off" }, p, save_history).on_click(cx.listener(
-                    move |_, _, _, cx| {
-                        room::set_save_history(!save_history, cx);
-                        cx.notify();
-                    },
-                ))),
+                .child(
+                    button("room-disable-history", if save_history { "Off" } else { "On" }, p, !save_history).on_click(cx.listener(
+                        move |_, _, _, cx| {
+                            room::set_save_history(!save_history, cx);
+                            cx.notify();
+                        },
+                    )),
+                ),
         );
         c.child(
             div()

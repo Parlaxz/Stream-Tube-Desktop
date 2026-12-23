@@ -771,8 +771,10 @@ impl Player {
         self.preloaded_until = 0.0;
         self.set_playback_ready(false, cx);
         self.save_progress(true);
-        if let Some(prev) = &self.video {
-            crate::api::web::report_stop(&prev.id, self.time);
+        if self.save_history {
+            if let Some(prev) = &self.video {
+                crate::api::web::report_stop(&prev.id, self.time);
+            }
         }
         let Some(mpv) = self.ensure_mpv(cx) else {
             self.video = Some(video);
@@ -1555,8 +1557,10 @@ impl Player {
         self.set_playback_ready(false, cx);
         self.save_progress(true);
         self.resume_on_show = false;
-        if let Some(v) = &self.video {
-            crate::api::web::report_stop(&v.id, self.time);
+        if self.save_history {
+            if let Some(v) = &self.video {
+                crate::api::web::report_stop(&v.id, self.time);
+            }
         }
         self.load_serial += 1;
         if let Some(m) = &self.mpv {
