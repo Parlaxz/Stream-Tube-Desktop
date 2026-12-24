@@ -141,19 +141,34 @@ fn recently_uploaded() -> anyhow::Result<Vec<Item>> {
         .collect())
 }
 
+/// One arrow press in the Shorts carousel: move by `delta` and stop at the ends.
+fn carousel_offset(current: f32, delta: f32, max_scroll: f32) -> f32 {
+    (current + delta).clamp(-max_scroll.max(0.0), 0.0)
+}
+
 pub struct HomePage {
     chip: usize,
     items: Load<Vec<Item>>,
     continuation: Option<String>,
     loading_more: bool,
     scroll: ScrollHandle,
+    shorts_scroll: ScrollHandle,
     serial: u64,
     source: String,
 }
 
 impl HomePage {
     pub fn new(chip: usize, refresh: bool, _window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mut s = Self { chip, items: Load::Loading, continuation: None, loading_more: false, scroll: ScrollHandle::new(), serial: 0, source: String::new() };
+        let mut s = Self {
+            chip,
+            items: Load::Loading,
+            continuation: None,
+            loading_more: false,
+            scroll: ScrollHandle::new(),
+            shorts_scroll: ScrollHandle::new(),
+            serial: 0,
+            source: String::new(),
+        };
         s.load(refresh, cx);
         s
     }
@@ -162,6 +177,7 @@ impl HomePage {
         let settings = store::settings_snapshot();
         self.source = feed_source();
         self.items = Load::Loading;
+        self.shorts_scroll.set_offset(Point::default());
         self.continuation = None;
         self.loading_more = false;
         self.serial += 1;
@@ -418,13 +434,57 @@ impl Render for HomePage {
                     let mut cards = cards.into_iter();
                     col = col.child(grid(cards.by_ref().take(split).collect(), width));
                     if !shorts.is_empty() && !s.hide_shorts {
+                        let cards: Vec<&VideoItem> = shorts.iter().take(8).filter_map(|i| i.as_video()).collect();
+                        // 200px cards with 16px gaps, as laid out below.
+                        let viewport: f32 = width.into();
+                        let max_scroll = (cards.len() as f32 * 216.0 - 16.0 - viewport).max(0.0);
+                        let offset: f32 = self.shorts_scroll.offset().x.into();
+                        let mut row = div().relative().child(nested_scroll(
+                            "home-shorts-wrap",
+                            div()
+                                .id("home-shorts")
+                                .flex()
+                                .gap_4()
+                                .overflow_x_scroll()
+                                .track_scroll(&self.shorts_scroll)
+                                .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
+                                .children(cards.into_iter().map(|v| div().flex_none().child(shorts_card(v, px(200.), cx)))),
+                        ));
+                        if offset < -0.5 {
+                            row = row.child(
+                                icon_button("shorts-prev", "chevron-left", cx)
+                                    .absolute()
+                                    .left_0()
+                                    .top(px(158.))
+                                    .bg(p.chip)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let cur: f32 = this.shorts_scroll.offset().x.into();
+                                        this.shorts_scroll.set_offset(point(px(carousel_offset(cur, viewport, max_scroll)), px(0.)));
+                                        cx.notify();
+                                    })),
+                            );
+                        }
+                        if max_scroll > 0.5 && offset > -max_scroll + 0.5 {
+                            row = row.child(
+                                icon_button("shorts-next", "chevron-right", cx)
+                                    .absolute()
+                                    .right_0()
+                                    .top(px(158.))
+                                    .bg(p.chip)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let cur: f32 = this.shorts_scroll.offset().x.into();
+                                        this.shorts_scroll.set_offset(point(px(carousel_offset(cur, -viewport, max_scroll)), px(0.)));
+                                        cx.notify();
+                                    })),
+                            );
+                        }
                         col = col.child(
                             div()
                                 .flex()
                                 .flex_col()
                                 .gap_4()
                                 .child(div().flex().items_center().gap_2().child(icon("zap").text_color(p.accent)).child(section_title("Shorts", cx)))
-                                .child(div().flex().gap_4().overflow_hidden().children(shorts.iter().take(8).filter_map(|i| i.as_video()).map(|v| shorts_card(v, px(200.), cx)))),
+                                .child(row),
                         );
                     }
                     col = col.child(grid(cards.collect(), width));
@@ -446,11 +506,20 @@ impl Render for HomePage {
 
 #[cfg(test)]
 mod tests {
-    use super::{append_new, restore_home, Item, SavedHome};
+    use super::{append_new, carousel_offset, restore_home, Item, SavedHome};
     use crate::api::types::VideoItem;
 
     fn video(id: &str) -> Item {
         Item::Video(VideoItem { id: id.into(), ..Default::default() })
+    }
+
+    #[test]
+    fn shorts_carousel_arrows_stop_at_the_ends() {
+        assert_eq!(carousel_offset(0.0, 700.0, 900.0), 0.0);
+        assert_eq!(carousel_offset(0.0, -700.0, 900.0), -700.0);
+        assert_eq!(carousel_offset(-700.0, -700.0, 900.0), -900.0);
+        assert_eq!(carousel_offset(-900.0, 700.0, 900.0), -200.0);
+        assert_eq!(carousel_offset(0.0, -700.0, 0.0), 0.0);
     }
 
     #[test]
