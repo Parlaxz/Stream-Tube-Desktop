@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.10
+
+### Home
+
+- The Shorts row now has left and right arrow buttons to scroll through its Shorts.
+
 ## 1.0.9
 
 ### Rooms
